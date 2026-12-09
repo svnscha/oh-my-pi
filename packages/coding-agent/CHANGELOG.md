@@ -30,6 +30,11 @@
 - Tern shows questions above the composer, like approval and secret prompts, with the answer count beside Cancel and Submit.
 - Gemini 4 models on Stencil now support up to 128k output tokens, including thinking, up from 64k.
 - The `perl` builtin runs loops, array access, subroutine calls, and method calls several times faster.
+- Changed addressing so an explicit agent address takes precedence over the viewed chat and a focused agent can be addressed from the composer
+- Long sessions spend less time saving messages between tool calls ([#22680](https://github.com/can1357/oh-my-pi/pull/22680) by [@itskaism](https://github.com/itskaism)).
+- Long sessions spend less time finding the last compaction during turn checks and prompt-cache bridge estimates ([#23024](https://github.com/can1357/oh-my-pi/pull/23024) by [@itskaism](https://github.com/itskaism)).
+- Stdio MCP servers are now shared across concurrent omp sessions by default, including handshake-era servers, so sessions reuse one process instead of starting one per session.
+- Live voice sessions now hold delegated results, progress and agent updates while you speak, judged from partial transcripts as they arrive, and send them in order once your turn has ended (15 s at most), so the voice answers you instead of reading a result over you. Updates also wait until the voice has stopped speaking. Set `live.holdContextWhileUserSpeaks` to `false` to send them at once. Route switches now also send a held answer as an update and drop control results of the old media, with or without the hold ([#22382](https://github.com/can1357/oh-my-pi/pull/22382) by [@svnscha](https://github.com/svnscha))
 
 ### Fixed
 
