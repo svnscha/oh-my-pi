@@ -16,6 +16,7 @@
 - Long sessions spend less time saving messages between tool calls ([#22680](https://github.com/can1357/oh-my-pi/pull/22680) by [@itskaism](https://github.com/itskaism)).
 - Long sessions spend less time finding the last compaction during turn checks and prompt-cache bridge estimates ([#23024](https://github.com/can1357/oh-my-pi/pull/23024) by [@itskaism](https://github.com/itskaism)).
 - Stdio MCP servers are now shared across concurrent omp sessions by default, including handshake-era servers, so sessions reuse one process instead of starting one per session.
+- Live voice sessions hold delegated results, progress and updates from background agents while you speak, and send them in arrival order 700 ms after your turn ends (3 s after your last words without a turn end, 15 s at most), so the voice answers what you said instead of reading out a result over you. Updates also wait until the voice has stopped speaking (judged from its audio, or from its transcript turns when the caller owns the audio). When the audio route switches, answers held for the old call reach the new one as updates and held progress is dropped; progress held for an aborted request is dropped too. Set `live.holdContextWhileUserSpeaks` to `false` to send them at once (part of [#23343](https://github.com/can1357/oh-my-pi/issues/23343)).
 
 ### Fixed
 
