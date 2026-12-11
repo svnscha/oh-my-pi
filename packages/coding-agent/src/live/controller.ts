@@ -103,7 +103,7 @@ export class LiveSessionController {
 	readonly #voice: string;
 	readonly #instructionsTemplate: string;
 	readonly #sdpOffer: string | undefined;
-	readonly #oauthAccessSource: OAuthAccessSource;
+	readonly #oauthAccessSource: OAuthAccessSource | undefined;
 
 	#transport: LiveTransport | undefined;
 	/** The custom server set by `live.endpoint`, resolved at start; unset uses Codex. */
@@ -146,7 +146,7 @@ export class LiveSessionController {
 		this.#voice = options.voice?.trim() || DEFAULT_LIVE_VOICE;
 		this.#instructionsTemplate = options.instructions ?? liveInstructionsTemplate;
 		this.#sdpOffer = options.sdpOffer;
-		this.#oauthAccessSource = options.oauthAccessSource ?? options.session.modelRegistry.authStorage;
+		this.#oauthAccessSource = options.oauthAccessSource;
 	}
 
 	/** Current realtime call phase. */
@@ -194,7 +194,7 @@ export class LiveSessionController {
 			const user = currentUser();
 			const instructions = prompt.render(this.#instructionsTemplate, user);
 			const transport = new LiveTransport({
-				authStorage: this.#oauthAccessSource,
+				authStorage: this.#oauthAccessSource ?? this.#session.modelRegistry.authStorage,
 				endpoint: this.#endpoint,
 				sessionId: this.#session.sessionId,
 				instructions,
