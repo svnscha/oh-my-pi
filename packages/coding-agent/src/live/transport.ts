@@ -1,4 +1,4 @@
-import { type AuthStorage, type OAuthAccess, withOAuthAccess } from "@oh-my-pi/pi-ai";
+import { type OAuthAccessSource, type OAuthAccess, withOAuthAccess } from "@oh-my-pi/pi-ai";
 import { getProxyForUrl, wrapFetchForProxy } from "@oh-my-pi/pi-ai/utils/proxy";
 import { CODEX_BASE_URL, getCodexAccountId, OPENAI_HEADERS } from "@oh-my-pi/pi-catalog/wire/codex";
 import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
@@ -84,7 +84,7 @@ export interface LiveTransportCallbacks {
 
 /** Configuration required to establish a live call. */
 export interface LiveTransportOptions {
-	authStorage: AuthStorage;
+	authStorage: OAuthAccessSource;
 	/** Custom realtime server; unset signals Codex with the session's ChatGPT (Codex) login. */
 	endpoint?: LiveEndpoint;
 	sessionId: string;

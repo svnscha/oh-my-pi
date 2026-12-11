@@ -1,6 +1,6 @@
 import * as os from "node:os";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, OAuthAccessSource } from "@oh-my-pi/pi-ai";
 import { AudioCapture } from "@oh-my-pi/pi-natives";
 import { prompt, toError } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -62,6 +62,12 @@ export interface LiveSessionControllerOptions {
 	 */
 	instructions?: string;
 	/**
+	 * Host-owned OAuth resolver for this call. Defaults to the text session's auth storage.
+	 * A service can bind it to a private refresh owner without sharing that owner's database
+	 * or refresh tokens. Failure never falls back to the text session's credentials.
+	 */
+	oauthAccessSource?: OAuthAccessSource;
+	/**
 	 * SDP offer from a caller-owned WebRTC peer that carries the microphone and speaker audio
 	 * (see `LiveTransportOptions.sdpOffer`). When set, no host microphone or speaker is opened;
 	 * the caller applies {@link LiveSessionController.sdpAnswer} to its peer after `start()`
@@ -97,6 +103,7 @@ export class LiveSessionController {
 	readonly #voice: string;
 	readonly #instructionsTemplate: string;
 	readonly #sdpOffer: string | undefined;
+	readonly #oauthAccessSource: OAuthAccessSource;
 
 	#transport: LiveTransport | undefined;
 	/** The custom server set by `live.endpoint`, resolved at start; unset uses Codex. */
@@ -139,6 +146,7 @@ export class LiveSessionController {
 		this.#voice = options.voice?.trim() || DEFAULT_LIVE_VOICE;
 		this.#instructionsTemplate = options.instructions ?? liveInstructionsTemplate;
 		this.#sdpOffer = options.sdpOffer;
+		this.#oauthAccessSource = options.oauthAccessSource ?? options.session.modelRegistry.authStorage;
 	}
 
 	/** Current realtime call phase. */
@@ -186,7 +194,7 @@ export class LiveSessionController {
 			const user = currentUser();
 			const instructions = prompt.render(this.#instructionsTemplate, user);
 			const transport = new LiveTransport({
-				authStorage: this.#session.modelRegistry.authStorage,
+				authStorage: this.#oauthAccessSource,
 				endpoint: this.#endpoint,
 				sessionId: this.#session.sessionId,
 				instructions,
