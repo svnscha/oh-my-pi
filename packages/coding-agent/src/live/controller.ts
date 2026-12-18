@@ -133,9 +133,6 @@ function clampLevel(level: number): number {
 	return Math.min(1, level);
 }
 
-/** Generation of a request made on media that a queued route switch is about to close; never the current one. */
-const DOOMED_GENERATION = -1;
-
 /** A delegation that ran, with the caller input count when it was made and the answer it got, if any. */
 interface DelegationRecord {
 	id: string;
@@ -296,9 +293,11 @@ export class LiveSessionController {
 	#mediaGeneration = 0;
 	/**
 	 * Route switches admitted that have not started closing the old media. A request made meanwhile is still on the
-	 * media about to close, so it gets {@link DOOMED_GENERATION}: whatever is sent for it becomes an update.
+	 * media about to close, so it gets a generation of its own below zero (never the current one, never another
+	 * request's): whatever is sent for it becomes an update.
 	 */
 	#switchesWaiting = 0;
+	#doomedGeneration = 0;
 	/** Rendered live instructions, shared by every Codex call of this session. */
 	#instructions = "";
 	/** The session's conversation before the call, seeding each of its Codex calls. */
@@ -574,7 +573,7 @@ export class LiveSessionController {
 
 	/** The generation a request made now belongs to (see {@link #switchesWaiting}). */
 	#requestGeneration(): number {
-		return this.#switchesWaiting > 0 ? DOOMED_GENERATION : this.#mediaGeneration;
+		return this.#switchesWaiting > 0 ? --this.#doomedGeneration : this.#mediaGeneration;
 	}
 
 	/** Starts a new media generation and converts what is held for the media before it (see {@link #mediaGeneration}). */
@@ -905,7 +904,8 @@ export class LiveSessionController {
 	#handleControlRequest(event: Extract<LiveServerEvent, { type: "control.requested" }>): void {
 		const { call_id: callId, control } = event;
 		logger.info("Live control request", { callId, action: control.action });
-		const generation = this.#mediaGeneration;
+		// Received while a switch waits: the result would land behind its barrier, on the next call.
+		const askedOn = this.#requestGeneration();
 		void (async () => {
 			let output: string;
 			try {
@@ -971,7 +971,7 @@ export class LiveSessionController {
 			}
 			this.#pushLiveState();
 			// The result belongs to the call that asked; a route switch meanwhile ended that call.
-			if (generation === this.#mediaGeneration) this.#queueSend(buildControlResult(callId, output));
+			if (askedOn === this.#mediaGeneration) this.#queueSend(buildControlResult(callId, output));
 		})();
 	}
 
