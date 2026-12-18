@@ -59,6 +59,8 @@ const RECONNECT_MAX_TURNS = 40;
 const RECONNECT_MAX_CHARS = 12_000;
 /** This call's voice turns kept for a route switch. */
 const CALL_TURNS_KEPT = 64;
+/** Turns announced by `turn.created` that are tracked at once; the oldest is dropped beyond it. */
+const OPEN_TURNS_KEPT = 32;
 
 /** Incremental or final transcript for one realtime conversational turn. */
 export interface LiveTranscript {
@@ -259,6 +261,10 @@ export class LiveSessionController {
 	#userTranscriptTurn = 0;
 	#assistantTranscriptTurn = 0;
 	#lastTranscript: LiveTranscript | undefined;
+	/** Turns the server opened with `turn.created` and has not finished, by turn id; oldest first. */
+	readonly #openTurns = new Map<string, { role: LiveTranscript["role"]; text: string; shown: boolean }>();
+	/** Ids (or `undefined` when the server sent none) of turns finished early because a newer turn of their role opened; their `turn.done` is still to come. */
+	readonly #finishedEarly: Record<LiveTranscript["role"], (string | undefined)[]> = { user: [], assistant: [] };
 	readonly #outputActivity = new OutputActivity(() =>
 		this.#guardEvent(() => {
 			if (this.#pendingDelegations.length === 0) this.#refreshAudioPhase();
@@ -715,8 +721,14 @@ export class LiveSessionController {
 			case "output_transcript.added":
 				this.#addTranscript("assistant", event.item.text);
 				break;
+			case "turn.created":
+				this.#openTurn(event.turn.id, event.turn.role, event.turn.transcript);
+				break;
+			case "turn.delta":
+				this.#extendTurn(event.turnId, event.delta);
+				break;
 			case "turn.done":
-				this.#finishTranscript(event.turn.role, event.turn.transcript);
+				this.#completeTurn(event.turn.id, event.turn.role, event.turn.transcript);
 				break;
 			case "delegation.created":
 				this.#handleDelegation(event);
@@ -781,6 +793,7 @@ export class LiveSessionController {
 	/** Records the exact prefix of an assistant utterance heard before barge-in. */
 	#handleTurnInterrupted(event: Extract<LiveServerEvent, { type: "turn.interrupted" }>): void {
 		const heard = event.heard_text.trim();
+		this.#dropOpenTurns("assistant");
 		if (heard) {
 			this.#storeTranscript("assistant", heard, true);
 			this.#recordTurn("assistant", `${heard} [interrupted]`);
@@ -1087,6 +1100,63 @@ export class LiveSessionController {
 			next = current + text;
 		}
 		this.#storeTranscript(role, next, false);
+	}
+
+	/** Starts tracking a turn the server opened; its partial text shows as the live transcript. */
+	#openTurn(id: string, role: LiveTranscript["role"], text: string): void {
+		// A new turn of a role starts while that role's previous turn has not seen its `turn.done`: finish the
+		// previous one with the text accumulated so far instead of merging both turns into one transcript. Its own
+		// `turn.done` arrives later and is then ignored (see #completeTurn).
+		for (const [openId, open] of this.#openTurns) {
+			if (open.role !== role) continue;
+			this.#openTurns.delete(openId);
+			if (open.shown) {
+				this.#finishTranscript(role, open.text);
+				const early = this.#finishedEarly[role];
+				early.push(openId);
+				if (early.length > OPEN_TURNS_KEPT) early.shift();
+			}
+		}
+		this.#openTurns.set(id, { role, text: "", shown: false });
+		if (this.#openTurns.size > OPEN_TURNS_KEPT) {
+			const oldest = this.#openTurns.keys().next().value;
+			if (oldest !== undefined) this.#openTurns.delete(oldest);
+		}
+		this.#extendTurn(id, text);
+	}
+
+	/** Appends a fragment to its open turn and shows the cumulative text; deltas of unknown turns are ignored. */
+	#extendTurn(id: string, fragment: string): void {
+		const open = this.#openTurns.get(id);
+		if (!open) return;
+		open.text += fragment;
+		const text = open.text.trim();
+		if (!text) return;
+		if (!open.shown) {
+			open.shown = true;
+			const current = open.role === "user" ? this.#userTranscript : this.#assistantTranscript;
+			const wasFinal = open.role === "user" ? this.#userTranscriptFinal : this.#assistantTranscriptFinal;
+			// The previous turn of this role is over, whatever it said: this one is a turn of its own.
+			if (!current || wasFinal) this.#startTranscriptTurn(open.role);
+		}
+		this.#storeTranscript(open.role, text, false);
+	}
+
+	/** Ends a turn with the server's full text; a turn already finished early is not finished twice. */
+	#completeTurn(id: string | undefined, role: LiveTranscript["role"], text: string): void {
+		const early = this.#finishedEarly[role];
+		const earlyIndex = id === undefined ? (early.length > 0 ? 0 : -1) : early.indexOf(id);
+		if (earlyIndex >= 0) {
+			early.splice(earlyIndex, 1);
+			return;
+		}
+		if (id !== undefined && this.#openTurns.get(id)?.role === role) this.#openTurns.delete(id);
+		else this.#dropOpenTurns(role);
+		this.#finishTranscript(role, text);
+	}
+
+	#dropOpenTurns(role: LiveTranscript["role"]): void {
+		for (const [id, open] of this.#openTurns) if (open.role === role) this.#openTurns.delete(id);
 	}
 
 	#finishTranscript(role: LiveTranscript["role"], text: string): void {
