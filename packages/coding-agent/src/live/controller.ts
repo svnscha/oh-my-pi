@@ -28,6 +28,7 @@ import {
 	type LiveInitialItem,
 	type LiveClientMessage,
 	type LiveServerEvent,
+	rawTurnPayloads,
 } from "./protocol";
 import { AssistantTurnActivity, OutputActivity } from "./output-activity";
 import { listHostAudioDevices } from "./devices";
@@ -847,8 +848,56 @@ export class LiveSessionController {
 	}
 
 	#ignoredTurnEvents = new Map<string, number>();
+	#sampledTurnEvents = { done: 0, interrupted: 0 };
+
+	/**
+	 * Fork test build only: one `Live turn trace` line per turn.created / turn.done / turn.interrupted, in arrival
+	 * order, and the raw JSON of the first 20 turn.done and 10 turn.interrupted events.
+	 */
+	#traceTurnEvent(event: LiveServerEvent): void {
+		// The sample of an unknown event is cut at 600 characters: a cut payload leaves the fields undefined.
+		const fields = (json: string | undefined): Record<string, unknown> => {
+			try {
+				const body = JSON.parse(json ?? "") as Record<string, unknown>;
+				const nested = body.turn;
+				const turn = typeof nested === "object" && nested !== null ? (nested as Record<string, unknown>) : body;
+				return {
+					role: turn.role ?? body.role,
+					id: turn.id ?? body.id ?? body.turn_id,
+					startMs: turn.start_ms ?? body.start_ms,
+				};
+			} catch {
+				return {};
+			}
+		};
+		if (event.type === "unknown" && event.wireType === "turn.created") {
+			const { role, id, startMs } = fields(event.payload);
+			const raw = role ? undefined : event.payload;
+			logger.info("Live turn trace", { event: "turn.created", role, id, startMs, raw });
+			return;
+		}
+		if (event.type !== "turn.done" && event.type !== "turn.interrupted") return;
+		const raw = rawTurnPayloads.get(event);
+		const { id } = fields(raw);
+		if (event.type === "turn.done") {
+			const chars = event.turn.transcript.length;
+			logger.info("Live turn trace", { event: "turn.done", role: event.turn.role, id, transcriptChars: chars });
+			const seen = (this.#sampledTurnEvents.done += 1);
+			if (seen <= 20) logger.info("Live turn event sample", { wireType: "turn.done", seen, payload: raw });
+			return;
+		}
+		logger.info("Live turn trace", { event: "turn.interrupted", id, heardChars: event.heard_text.length });
+		if ((this.#sampledTurnEvents.interrupted += 1) <= 10) {
+			logger.info("Live turn event sample", {
+				wireType: "turn.interrupted",
+				seen: this.#sampledTurnEvents.interrupted,
+				payload: raw,
+			});
+		}
+	}
 
 	#handleLiveEvent(event: LiveServerEvent): void {
+		this.#traceTurnEvent(event);
 		switch (event.type) {
 			case "session.started":
 				// Mute wins over server-driven phases: a remote peer treats any other phase as unmuted.

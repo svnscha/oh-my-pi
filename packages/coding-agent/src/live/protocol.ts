@@ -245,6 +245,17 @@ function parseUsage(value: unknown): LiveUsage | null {
 	};
 }
 
+/**
+ * Fork test build only: the raw JSON of parsed `turn.done` and `turn.interrupted` events, kept beside the event
+ * (not on it, so the parsed shape is unchanged) for the wire trace in the controller.
+ */
+export const rawTurnPayloads = new WeakMap<object, string>();
+
+function withRaw(event: LiveServerEvent | null, parsed: UnknownRecord): LiveServerEvent | null {
+	if (event) rawTurnPayloads.set(event, JSON.stringify(parsed).slice(0, 1500));
+	return event;
+}
+
 /** Parse a JSON string or decoded value from the Frameless Bidi data channel. */
 export function parseLiveServerEvent(payload: unknown): LiveServerEvent | null {
 	const parsed = parsePayload(payload);
@@ -265,13 +276,13 @@ export function parseLiveServerEvent(payload: unknown): LiveServerEvent | null {
 		case "output_transcript.added":
 			return parseTranscriptAddedEvent(parsed.type, parsed);
 		case "turn.done":
-			return parseTurnDoneEvent(parsed);
+			return withRaw(parseTurnDoneEvent(parsed), parsed);
 		case "delegation.created":
 			return parseDelegationCreatedEvent(parsed);
 		case "control.requested":
 			return parseControlRequestedEvent(parsed);
 		case "turn.interrupted":
-			return parseTurnInterruptedEvent(parsed);
+			return withRaw(parseTurnInterruptedEvent(parsed), parsed);
 		case "error":
 			return parseErrorEvent(parsed);
 		default:
