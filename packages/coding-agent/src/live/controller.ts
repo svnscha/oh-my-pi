@@ -1400,13 +1400,7 @@ export class LiveSessionController {
 		this.#retireThrough(newest);
 	}
 
-	#deliverFinal(
-		delegationId: string,
-		text: string,
-		key: string,
-		timing: "early" | "end",
-		generation?: number,
-	): void {
+	#deliverFinal(delegationId: string, text: string, key: string, timing: "early" | "end", generation?: number): void {
 		// An answer held across a route switch must not find a request that reuses its id on the new media.
 		const owner = this.#pendingDelegations.find(
 			entry => entry.id === delegationId && (generation === undefined || entry.record.generation === generation),
