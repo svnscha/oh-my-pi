@@ -336,6 +336,7 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 			settings: Settings.isolated({}),
 			sessionId: "s1",
 			messages: history,
+			peekPendingInvoker: () => undefined,
 			get isStreaming() {
 				return streaming;
 			},
@@ -664,6 +665,50 @@ describe("context held while the user speaks across a route switch", () => {
 		expect(contexts(first?.sent)).toEqual([]);
 		expect(contexts(call.transports[1]?.sent)).toEqual([
 			["session.context.append", undefined, expect.stringContaining("Fixed on main.")],
+		]);
+		await call.controller.stop();
+	});
+
+	test("an answer held across a switch can still be discarded by the stop hook that pauses the run", async () => {
+		const call = await startRoutedCall(HOST);
+		const [first] = call.transports;
+		first?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d1", content: [{ type: "input_text", text: "Main" }] },
+		});
+		const draft = assistant("Draft that the hook rejects.");
+		call.emit({ type: "message_start", message: draft });
+		call.emit({ type: "message_end", message: draft });
+		await call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		call.emit({ type: "agent_pause", yielded: false, awaiting: false, messages: [draft] });
+		call.emit({ type: "agent_end", messages: [draft] });
+		await settle();
+		expect(contexts(call.transports[1]?.sent)).toEqual([]);
+		await call.controller.stop();
+	});
+
+	test("a reply arriving after a switch stays behind the answer held across it", async () => {
+		const call = await startRoutedCall(HOST);
+		const [first] = call.transports;
+		first?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d1", content: [{ type: "input_text", text: "Main" }] },
+		});
+		const draft = assistant("Fixed on main.");
+		call.emit({ type: "message_start", message: draft });
+		call.emit({ type: "message_end", message: draft });
+		await call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		// A peer's message in the same run is answered after the switch, with nothing pending.
+		const peerReply = assistant("Noted, the cache is warm.");
+		call.emit({ type: "message_start", message: peerReply });
+		call.emit({ type: "message_end", message: peerReply });
+		await settle();
+		expect(contexts(call.transports[1]?.sent)).toEqual([]);
+		call.emit({ type: "agent_end", messages: [draft, peerReply] });
+		await settle();
+		expect(contexts(call.transports[1]?.sent)).toEqual([
+			["session.context.append", undefined, expect.stringContaining("Fixed on main.")],
+			["session.context.append", undefined, expect.stringContaining("Noted, the cache is warm.")],
 		]);
 		await call.controller.stop();
 	});
