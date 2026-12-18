@@ -462,6 +462,47 @@ test("an abort keeps the update a finished run already produced for another agen
 	await call.controller.stop();
 });
 
+test("an abort never sends the answer it cancels, even when nothing holds it back", async () => {
+	const call = await startCall();
+	call.streamMessage(assistant("Fixed.", "stop"));
+	call.agent({
+		type: "message_end",
+		message: {
+			role: "custom",
+			customType: "irc:incoming",
+			content: "ping",
+			display: true,
+			attribution: "agent",
+			details: { from: "peer-a", fromLabel: "Agent A" },
+			timestamp: 1,
+		},
+	} as AgentSessionEvent);
+	call.streamMessage(assistant("Reply to A.", "stop"));
+	call.setStreaming(true);
+	call.live({ type: "control.requested", call_id: "c1", control: { action: "abort" } });
+	await drain();
+	expect(call.finalTargets).toEqual([]);
+	expect(call.sent.map(entry => entry.type)).toEqual(["session.context.append"]);
+	expect(call.sent[0]?.text).toContain("Reply to A.");
+	await call.controller.stop();
+});
+
+test("aborting foreign work keeps the answered request replayable for its repeat", async () => {
+	const call = await startCall();
+	call.answer("Done.");
+	await drain();
+	expect(call.finalTargets).toEqual(["d1"]);
+	// An independent run (another agent's task) is cancelled; no request of the voice is involved.
+	call.setStreaming(true);
+	call.live({ type: "control.requested", call_id: "c1", control: { action: "abort" } });
+	await drain();
+	// The voice repeats d1's words with no caller input: answered again at once, no second agent job.
+	call.delegate("d2", "check d1");
+	await drain();
+	expect(call.finalTargets).toEqual(["d1", "d2"]);
+	await call.controller.stop();
+});
+
 test("a result arriving while an update waits for the voice does not overtake it", async () => {
 	const call = await startCall();
 	call.answer("Done.");

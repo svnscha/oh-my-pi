@@ -184,6 +184,8 @@ interface HeldAnswer {
 	delegationId: string;
 	text: string;
 	key: string;
+	/** Media generation of the request, kept because a route switch can end its pending entry before the answer goes. */
+	generation: number;
 	/** `source`: the label of the one agent that fed the message, fixed when it was held; empty if none or unclear. */
 	later: { text: string; key: string; source: string }[];
 }
@@ -530,10 +532,8 @@ export class LiveSessionController {
 			this.#refreshAudioPhase();
 			// Requests made while the switch waited were still on the old media.
 			this.#retireMedia();
-			// A finished answer held for the run's end, and the run's updates, go to the hold before ownership is cleared.
-			const held = this.#candidate;
-			this.#candidate = undefined;
-			if (held) this.#deliverCandidate(held, "end");
+			// A finished answer held for the run's end stays held (a stop hook may still discard it); it keeps its
+			// generation and goes out as an update when the run ends, so no pending entry is needed for it.
 			const retired = requestIds(this.#pendingDelegations.splice(0));
 			// The new media session may reuse delegation ids and its own caller inputs are counted afresh.
 			this.#lastDelegation = undefined;
@@ -905,6 +905,7 @@ export class LiveSessionController {
 	#handleControlRequest(event: Extract<LiveServerEvent, { type: "control.requested" }>): void {
 		const { call_id: callId, control } = event;
 		logger.info("Live control request", { callId, action: control.action });
+		const generation = this.#mediaGeneration;
 		void (async () => {
 			let output: string;
 			try {
@@ -920,10 +921,19 @@ export class LiveSessionController {
 							// reply is dropped below with its progress, the updates stay.
 							const finished = this.#candidate;
 							this.#candidate = undefined;
-							if (finished) this.#deliverCandidate(finished, "end");
+							if (finished) {
+								// The aborted request's answer was never sent and is not now; the run's later messages
+								// are replies to other agents and still go out, in order.
+								this.#deliveredAnswers.add(finished.key);
+								for (const { text, key, source } of finished.later) this.#deliverUpdate(text, key, source);
+							}
+							// A repeat of an aborted request is a new request, not a replay of its dropped answer; the
+							// answered request of an earlier run stays replayable when only foreign work is aborted.
+							const lastRecord = this.#lastDelegation;
+							if (lastRecord && this.#pendingDelegations.some(entry => entry.record === lastRecord)) {
+								this.#lastDelegation = undefined;
+							}
 							this.#pendingDelegations.length = 0;
-							// A repeat of an aborted request is a new request, not a replay of its dropped answer.
-							this.#lastDelegation = undefined;
 							this.#answering = undefined;
 							this.#contextGate?.rewrite(held =>
 								held.item.kind !== "update" &&
@@ -960,7 +970,8 @@ export class LiveSessionController {
 				output = `Control action failed: ${toError(cause).message}`;
 			}
 			this.#pushLiveState();
-			this.#queueSend(buildControlResult(callId, output));
+			// The result belongs to the call that asked; a route switch meanwhile ended that call.
+			if (generation === this.#mediaGeneration) this.#queueSend(buildControlResult(callId, output));
 		})();
 	}
 
@@ -1217,10 +1228,11 @@ export class LiveSessionController {
 			return;
 		}
 		if (event.type === "message_start" && event.message.role === "assistant") {
+			// First: delivering an answer held for an older request clears the inputs it was fed by.
+			this.#startAnswer();
 			for (const [from, label] of this.#pendingInputs.senders) this.#answerInputs.senders.set(from, label);
 			this.#answerInputs.mixed ||= this.#pendingInputs.mixed;
 			this.#pendingInputs = { senders: new Map(), mixed: false };
-			this.#startAnswer();
 			return;
 		}
 		if (event.type === "message_end" && event.message.role === "assistant") {
@@ -1246,14 +1258,18 @@ export class LiveSessionController {
 
 	/** An assistant message starts: it answers the newest pending delegation. */
 	#startAnswer(): void {
-		const newest = this.#pendingDelegations.at(-1)?.id;
+		const newest = this.#pendingDelegations.at(-1);
 		const candidate = this.#candidate;
-		// The run moved on to a newer request, so the answer held for an older one is final.
-		if (candidate && newest !== undefined && newest !== candidate.delegationId) {
+		// The run moved on to a newer request (or one on newer media), so the answer held for an older one is final.
+		if (
+			candidate &&
+			newest !== undefined &&
+			(newest.id !== candidate.delegationId || newest.record.generation !== candidate.generation)
+		) {
 			this.#candidate = undefined;
 			this.#deliverCandidate(candidate, "early");
 		}
-		this.#answering = newest;
+		this.#answering = newest?.id;
 	}
 
 	#finishAnswer(message: AssistantMessage): void {
@@ -1317,7 +1333,7 @@ export class LiveSessionController {
 		}
 		// The answer to the request itself: the inputs behind it label nothing that follows.
 		this.#answerInputs = { senders: new Map(), mixed: false };
-		this.#candidate = { delegationId: pending.id, text, key, later: [] };
+		this.#candidate = { delegationId: pending.id, text, key, generation: pending.record.generation, later: [] };
 	}
 
 	/** Tells the voice an answer no request awaits, for it to relay at the next natural pause. */
@@ -1354,19 +1370,20 @@ export class LiveSessionController {
 
 	/** The answer first, then the run's later messages as updates in arrival order. */
 	#deliverCandidate(candidate: HeldAnswer, timing: "early" | "end"): void {
-		this.#deliverFinal(candidate.delegationId, candidate.text, candidate.key, timing);
+		this.#deliverFinal(candidate.delegationId, candidate.text, candidate.key, timing, candidate.generation);
 		for (const { text, key, source } of candidate.later) this.#deliverUpdate(text, key, source);
 	}
 
 	#deliverAtEnd(messages: readonly AgentMessage[]): void {
-		const newest = this.#pendingDelegations.at(-1)?.id;
-		if (newest === undefined) return;
 		const candidate = this.#candidate;
 		this.#candidate = undefined;
 		if (candidate) {
 			this.#deliverCandidate(candidate, "end");
-			return;
+			// An answer held across a route switch is for the old media; the request pending now still awaits its own.
+			if (candidate.generation === this.#mediaGeneration) return;
 		}
+		const newest = this.#pendingDelegations.at(-1)?.id;
+		if (newest === undefined) return;
 		// No answer streamed for a pending request (a resumed run): the run's last visible answer goes to the newest.
 		for (let index = messages.length - 1; index >= 0; index -= 1) {
 			const message = messages[index];
@@ -1383,8 +1400,17 @@ export class LiveSessionController {
 		this.#retireThrough(newest);
 	}
 
-	#deliverFinal(delegationId: string, text: string, key: string, timing: "early" | "end"): void {
-		const owner = this.#pendingDelegations.find(entry => entry.id === delegationId);
+	#deliverFinal(
+		delegationId: string,
+		text: string,
+		key: string,
+		timing: "early" | "end",
+		generation?: number,
+	): void {
+		// An answer held across a route switch must not find a request that reuses its id on the new media.
+		const owner = this.#pendingDelegations.find(
+			entry => entry.id === delegationId && (generation === undefined || entry.record.generation === generation),
+		);
 		// The voice's newest id for the request: a duplicate folded into it, else the request's own.
 		const target = owner?.duplicates.at(-1) ?? delegationId;
 		if (!this.#deliveredAnswers.has(key)) {
@@ -1394,10 +1420,10 @@ export class LiveSessionController {
 				owner.record.answer = text;
 				owner.record.answerTarget = target;
 			}
-			this.#sendFinal(target, text, owner?.record.generation ?? this.#requestGeneration());
+			this.#sendFinal(target, text, owner?.record.generation ?? generation ?? this.#requestGeneration());
 			logger.info("Live delegation answered", { delegationId: target, chars: text.length, timing });
 		}
-		this.#retireThrough(delegationId);
+		if (owner || generation === undefined) this.#retireThrough(delegationId);
 	}
 
 	/** Hands a final answer for `delegationId` to the voice, through the hold. */
