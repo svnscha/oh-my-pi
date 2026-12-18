@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Updates relayed to the voice during a `/live` call now arrive as a session notice rather than caller speech, and name the agent that messaged the session only when that one agent alone fed the update ([#23343](https://github.com/can1357/oh-my-pi/issues/23343)).
+
 ## [19.8.2] - 2026-12-18
 
 ### Added
