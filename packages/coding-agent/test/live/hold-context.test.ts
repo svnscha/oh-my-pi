@@ -124,7 +124,8 @@ async function startCall(settings: Record<string, unknown> = {}) {
 	const delegate = (id: string) =>
 		live({
 			type: "delegation.created",
-			item: { type: "delegation", target: "client", id, content: [{ type: "input_text", text: "check it" }] },
+			// Distinct per request: the same text with no caller input in between is a repeat, answered once.
+			item: { type: "delegation", target: "client", id, content: [{ type: "input_text", text: `check ${id}` }] },
 		});
 	delegate("d1");
 	return {

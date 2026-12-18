@@ -25,7 +25,11 @@ import {
 import * as liveTransport from "@oh-my-pi/pi-coding-agent/live/transport";
 import type { LiveTransportOptions } from "@oh-my-pi/pi-coding-agent/live/transport";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
-import { USER_TURN_HOLD_MS, USER_TURN_MAX_HOLD_MS, USER_TURN_STALE_MS } from "@oh-my-pi/pi-coding-agent/live/user-turn-gate";
+import {
+	USER_TURN_HOLD_MS,
+	USER_TURN_MAX_HOLD_MS,
+	USER_TURN_STALE_MS,
+} from "@oh-my-pi/pi-coding-agent/live/user-turn-gate";
 import type { TspEvent, TspQuery, TspReply } from "@oh-my-pi/pi-wire";
 
 afterEach(() => {

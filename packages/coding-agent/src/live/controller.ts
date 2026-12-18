@@ -503,8 +503,8 @@ export class LiveSessionController {
 			throw new Error("This live call's audio cannot move: its peer belongs to the caller");
 		}
 		this.#switchesInFlight += 1;
-		// Everything pending now belongs to the media about to close.
-		this.#retireMediaDelegations(requestIds(this.#pendingDelegations));
+		// Everything pending now, and everything already answered but still held, belongs to the media about to close.
+		this.#retireMediaDelegations(requestIds(this.#pendingDelegations), true);
 		// Sends already queued go out on the old call first; ones queued meanwhile wait for the new one.
 		const previous = this.#sendChain;
 		const switching = (async () => {
@@ -553,11 +553,14 @@ export class LiveSessionController {
 	}
 
 	/** Marks requests of the closing media obsolete and converts what is held for them (see {@link #obsoleteDelegations}). */
-	#retireMediaDelegations(ids: readonly string[]): void {
+	#retireMediaDelegations(ids: readonly string[], includeHeld = false): void {
 		for (const id of ids) this.#obsoleteDelegations.add(id);
 		this.#contextGate?.rewrite(held => {
 			const { item } = held;
-			if (item.kind === "update" || !this.#obsoleteDelegations.has(item.delegationId)) return held;
+			if (item.kind === "update") return held;
+			// A request answered before the switch has left the pending list, but its held items still belong to the old media.
+			if (includeHeld) this.#obsoleteDelegations.add(item.delegationId);
+			else if (!this.#obsoleteDelegations.has(item.delegationId)) return held;
 			if (item.kind === "progress") return undefined;
 			return { item: { kind: "update", text: item.text, source: "" }, waitForQuiet: true };
 		});
