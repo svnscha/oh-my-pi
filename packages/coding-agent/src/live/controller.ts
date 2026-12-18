@@ -120,6 +120,9 @@ function clampLevel(level: number): number {
 	return Math.min(1, level);
 }
 
+/** Delegations of a call remembered for repeat detection. */
+const DELEGATION_LOG_KEPT = 32;
+
 /** Comparable form of spoken text: case, punctuation, and spacing differ between transcript and request. */
 function normalizeSpeech(text: string): string {
 	return text
@@ -231,7 +234,11 @@ export class LiveSessionController {
 	#emittedInputLevel = -1;
 	#emittedOutputLevel = -1;
 	/** Delegations still awaiting their final answer, oldest first. */
-	readonly #pendingDelegations: { id: string; whileBusy: boolean }[] = [];
+	readonly #pendingDelegations: { id: string; whileBusy: boolean; duplicates: string[] }[] = [];
+	/** Recent delegations of the call, oldest first, for spotting a repeat the voice model sends by itself. */
+	readonly #delegationLog: { id: string; request: string; userTurns: number; answer?: string }[] = [];
+	/** User turns finished in this call, not counting a turn that only voices a delegated request. */
+	#userTurnsDone = 0;
 	/** Pending delegation the streaming assistant message answers, snapshotted at its start. */
 	#answering: string | undefined;
 	/** Answer held for delivery when the run ends or pauses, unless a newer delegation retires it sooner. */
@@ -822,6 +829,7 @@ export class LiveSessionController {
 		request = request.trim();
 		if (!request) return;
 		const delegationId = event.item.id;
+		if (this.#deduplicateDelegation(delegationId, request)) return;
 		// A request steered into a busy run is answered by the run's next message, not at its end.
 		const whileBusy = this.#session.isStreaming;
 		const details: LiveDelegationDetails = {
@@ -830,7 +838,9 @@ export class LiveSessionController {
 			...(whileBusy ? { whileBusy: true } : {}),
 		};
 		this.#session.activeVoiceCall = this.#callId;
-		this.#pendingDelegations.push({ id: delegationId, whileBusy });
+		this.#pendingDelegations.push({ id: delegationId, whileBusy, duplicates: [] });
+		this.#delegationLog.push({ id: delegationId, request: normalizeSpeech(request), userTurns: this.#userTurnsDone });
+		if (this.#delegationLog.length > DELEGATION_LOG_KEPT) this.#delegationLog.shift();
 		this.#refreshAudioPhase();
 		logger.info("Live delegation", {
 			delegationId,
@@ -852,6 +862,30 @@ export class LiveSessionController {
 				{ triggerTurn: true },
 			)
 			.catch(cause => this.#reportFailure(toError(cause)));
+	}
+
+	/**
+	 * Whether `request` repeats the call's latest delegation with the same words while no user turn finished in
+	 * between: the voice model delegating one utterance twice, not a caller asking again. A duplicate starts no
+	 * agent turn. While the earlier delegation is pending, the duplicate's id is folded into it and the answer
+	 * goes out against the newest id the voice holds. Once it was answered, that answer is sent again against
+	 * the duplicate's id, so the voice is not left waiting on it. An earlier delegation that ended without an
+	 * answer of its own is not a basis for either, and the request runs.
+	 */
+	#deduplicateDelegation(delegationId: string, request: string): boolean {
+		const normalized = normalizeSpeech(request);
+		const earlier = this.#delegationLog.findLast(entry => entry.request === normalized);
+		if (!earlier || earlier.userTurns !== this.#userTurnsDone) return false;
+		const pending = this.#pendingDelegations.find(entry => entry.id === earlier.id);
+		if (pending) {
+			pending.duplicates.push(delegationId);
+			logger.info("Live delegation deduplicated", { delegationId, duplicateOf: earlier.id, state: "pending" });
+			return true;
+		}
+		if (earlier.answer === undefined) return false;
+		this.#sendFinal(delegationId, earlier.answer);
+		logger.info("Live delegation deduplicated", { delegationId, duplicateOf: earlier.id, state: "answered" });
+		return true;
 	}
 
 	/**
@@ -880,6 +914,7 @@ export class LiveSessionController {
 			this.#awaitingRequestTurn = undefined;
 			if (awaiting && normalizeSpeech(text) === awaiting.request) delegationId = awaiting.delegationId;
 		}
+		if (role === "user" && !delegationId) this.#userTurnsDone += 1;
 		this.#callTurns.push({ role, text });
 		if (this.#callTurns.length > CALL_TURNS_KEPT) this.#callTurns.splice(0, this.#callTurns.length - CALL_TURNS_KEPT);
 		if (!delegationId) {
@@ -1043,21 +1078,32 @@ export class LiveSessionController {
 	}
 
 	#deliverFinal(delegationId: string, text: string, key: string, timing: "early" | "end"): void {
+		const index = this.#pendingDelegations.findIndex(entry => entry.id === delegationId);
+		// The voice's newest id for the request: a duplicate folded into it, else the request's own.
+		const target = this.#pendingDelegations[index]?.duplicates.at(-1) ?? delegationId;
+		for (const entry of this.#pendingDelegations.slice(0, index + 1)) {
+			const logged = this.#delegationLog.find(candidate => candidate.id === entry.id);
+			if (logged) logged.answer = text;
+		}
 		if (!this.#deliveredAnswers.has(key)) {
 			this.#deliveredAnswers.add(key);
-			// Custom endpoints with a direct-TTS fast path speak the agent's already-spoken-prose
-			// reply immediately without a second LLM round-trip; Codex keeps its chunked context append.
-			if (this.#endpoint && text.length <= 600 && !text.includes("```")) {
-				this.#queueSend(buildResponseSpeak(text, delegationId));
-			} else {
-				const finalContext = prompt.render(agentFinalMessageTemplate, { message: text });
-				for (const chunk of chunkLiveContext(finalContext)) {
-					this.#queueSend(buildDelegationContextAppend(delegationId, chunk));
-				}
-			}
-			logger.info("Live delegation answered", { delegationId, chars: text.length, timing });
+			this.#sendFinal(target, text);
+			logger.info("Live delegation answered", { delegationId: target, chars: text.length, timing });
 		}
 		this.#retireThrough(delegationId);
+	}
+
+	#sendFinal(delegationId: string, text: string): void {
+		// Custom endpoints with a direct-TTS fast path speak the agent's already-spoken-prose
+		// reply immediately without a second LLM round-trip; Codex keeps its chunked context append.
+		if (this.#endpoint && text.length <= 600 && !text.includes("```")) {
+			this.#queueSend(buildResponseSpeak(text, delegationId));
+		} else {
+			const finalContext = prompt.render(agentFinalMessageTemplate, { message: text });
+			for (const chunk of chunkLiveContext(finalContext)) {
+				this.#queueSend(buildDelegationContextAppend(delegationId, chunk));
+			}
+		}
 	}
 
 	/** Retires `delegationId` and every older pending delegation: the newest answer covers them. */

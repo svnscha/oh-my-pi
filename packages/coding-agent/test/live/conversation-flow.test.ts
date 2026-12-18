@@ -379,3 +379,65 @@ describe("custom-endpoint Thinker controls, live state, direct TTS, and barge-in
 		expect(promptText).not.toContain("in auth and billing");
 	});
 });
+
+describe("live duplicate delegations", () => {
+	const finals = (call: Awaited<ReturnType<typeof startCall>>) =>
+		call.sent
+			.filter(message => message.type === "delegation.context.append" && message.channel === undefined)
+			.map(message => [message.delegation_item_id, message.content?.[0]?.text]);
+
+	test("a repeat with no user turn in between starts no second agent turn and is answered once, on the newest id", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the build status");
+		call.delegate("d2", "check the build status.");
+		call.emit({ type: "agent_start" });
+		const reply = assistant("The build is green.");
+		call.answer(reply);
+		call.emit({ type: "agent_end", messages: [reply] });
+		await call.sends(1);
+		await call.controller.stop();
+
+		expect(call.backendSees()).toHaveLength(1);
+		expect(finals(call)).toEqual([["d2", expect.stringContaining("The build is green.")]]);
+	});
+
+	test("the voice's own turn for the request finishing late does not make a repeat a new ask", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the build status");
+		call.turn("user", "Check the build status.");
+		call.delegate("d2", "Check the build status");
+
+		expect(call.backendSees()).toHaveLength(1);
+		await call.controller.stop();
+	});
+
+	test("a repeat after the caller spoke again runs as its own request", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the build status");
+		call.turn("user", "Check the build status.");
+		call.turn("assistant", "Looking.");
+		call.turn("user", "Please check again.");
+		call.delegate("d2", "Check the build status");
+
+		expect(call.backendSees()).toHaveLength(2);
+		await call.controller.stop();
+	});
+
+	test("a repeat after the first was answered gets the same answer against its own id", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the build status");
+		call.emit({ type: "agent_start" });
+		const reply = assistant("The build is green.");
+		call.answer(reply);
+		call.emit({ type: "agent_end", messages: [reply] });
+		call.delegate("d2", "Check the build status");
+		await call.sends(2);
+		await call.controller.stop();
+
+		expect(call.backendSees()).toHaveLength(1);
+		expect(finals(call)).toEqual([
+			["d1", expect.stringContaining("The build is green.")],
+			["d2", expect.stringContaining("The build is green.")],
+		]);
+	});
+});
