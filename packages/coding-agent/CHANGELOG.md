@@ -44,6 +44,9 @@
 ### Fixed
 
 - Fixed `/live` losing the real answer when other agents message the coordinator during a run. The first final reply to a request stays its answer, and later replies in the same run are spoken as updates after it. Progress messages, failed attempts and answers the session discards and redoes are never the answer ([#23343](https://github.com/can1357/oh-my-pi/issues/23343)).
+### Changed
+
+- Updates relayed to the voice during a `/live` call now arrive as a session notice rather than caller speech, and name the agent that messaged the session only when that one agent alone fed the update ([#23343](https://github.com/can1357/oh-my-pi/issues/23343)).
 
 ## [19.8.2] - 2026-12-18
 

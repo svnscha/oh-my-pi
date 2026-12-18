@@ -46,6 +46,12 @@ import {
 import { estimateCodexLiveVoiceCost } from "./usage-cost";
 import type { LivePhase } from "../modes/view-model/apps/live-visualizer";
 
+/** What fed an assistant answer: inter-agent senders by id (value: display label), and whether anything else did. */
+interface UpdateInputs {
+	senders: Map<string, string>;
+	mixed: boolean;
+}
+
 /** Voice turns handed to the coding agent with each delegation: the newest ones within both caps. */
 const DELEGATION_CONTEXT_MAX_TURNS = 12;
 const DELEGATION_CONTEXT_MAX_CHARS = 2000;
@@ -165,7 +171,8 @@ interface HeldAnswer {
 	delegationId: string;
 	text: string;
 	key: string;
-	later: { text: string; key: string }[];
+	/** `source`: the label of the one agent that fed the message, fixed when it was held; empty if none or unclear. */
+	later: { text: string; key: string; source: string }[];
 }
 
 /** The attempt failed or was aborted; the loop retries or continues it without a pause. */
@@ -279,6 +286,13 @@ export class LiveSessionController {
 	 * request itself (the user steering by typing) also arrives as an update, not as the answer.
 	 */
 	#candidate: HeldAnswer | undefined;
+	/** Inputs that reached the session but no assistant message has started on yet. */
+	#pendingInputs: UpdateInputs = { senders: new Map(), mixed: false };
+	/**
+	 * Inputs behind the answer being produced; dropped once it is delivered or the caller speaks. A message held
+	 * for later (see {@link #candidate}) takes its share when it is held, so its label survives the wait.
+	 */
+	#answerInputs: UpdateInputs = { senders: new Map(), mixed: false };
 	/** {@link answerKey}s of assistant messages already delivered as final answers. */
 	readonly #deliveredAnswers = new Set<string>();
 	/** Finished voice turns since the previous delegation. */
@@ -773,6 +787,8 @@ export class LiveSessionController {
 				break;
 			case "turn.done":
 				if (event.turn.role === "user") this.#userInputs += 1;
+				// Before transcript deduplication: a repeated "Okay." is still a new caller turn.
+				if (event.turn.role === "user" && event.turn.transcript.trim()) this.#callerSpoke();
 				this.#finishTranscript(event.turn.role, event.turn.transcript);
 				break;
 			case "delegation.created":
@@ -1037,7 +1053,31 @@ export class LiveSessionController {
 			this.#pushLiveState();
 			return;
 		}
+		if (event.type === "message_end" && event.message.role === "user") {
+			// Written input feeds the coming answer too, so no single peer may claim it.
+			this.#clearUpdateInputs();
+			this.#pendingInputs.mixed = true;
+			return;
+		}
+		if (event.type === "message_end" && event.message.role === "custom") {
+			if (event.message.customType === "irc:incoming") {
+				const details = event.message.details as { from?: unknown; fromLabel?: unknown } | undefined;
+				const { from, fromLabel } = details ?? {};
+				if (typeof from === "string" && from) {
+					this.#pendingInputs.senders.set(from, typeof fromLabel === "string" && fromLabel ? fromLabel : from);
+				} else {
+					this.#pendingInputs.mixed = true;
+				}
+			} else {
+				// Jobs, service exits, output notices, skills: anything but a peer message is another source.
+				this.#pendingInputs.mixed = true;
+			}
+			return;
+		}
 		if (event.type === "message_start" && event.message.role === "assistant") {
+			for (const [from, label] of this.#pendingInputs.senders) this.#answerInputs.senders.set(from, label);
+			this.#answerInputs.mixed ||= this.#pendingInputs.mixed;
+			this.#pendingInputs = { senders: new Map(), mixed: false };
 			this.#startAnswer();
 			return;
 		}
@@ -1054,6 +1094,8 @@ export class LiveSessionController {
 		// A run held open by background work (a subagent, an async job) pauses once the model has
 		// answered; its `agent_end` may come much later, so the voice takes the answer at the pause.
 		if (event.type === "agent_end" || (event.type === "agent_pause" && event.yielded)) {
+			// The run's answer is delivered or there was none: its inputs must not label a later run.
+			this.#answerInputs = { senders: new Map(), mixed: false };
 			this.#activeTools.clear();
 			this.#pushLiveState();
 			this.#deliverAtEnd(event.messages);
@@ -1112,8 +1154,10 @@ export class LiveSessionController {
 			const earlier = this.#candidate;
 			this.#candidate = undefined;
 			if (earlier?.delegationId === pending.id) {
+				// The answer's delivery retires its inputs; this message's own were taken first.
+				const source = this.#takeUpdateSource();
 				this.#deliverCandidate(earlier, "early");
-				this.#deliverUpdate(text, key);
+				this.#deliverUpdate(text, key, source);
 			} else {
 				this.#deliverFinal(pending.id, text, key, "early");
 			}
@@ -1121,21 +1165,32 @@ export class LiveSessionController {
 		}
 		const held = this.#candidate;
 		if (held?.delegationId === pending.id) {
-			held.later.push({ text, key });
+			// The label is taken now: the run's end clears the inputs long before this update goes out.
+			held.later.push({ text, key, source: this.#takeUpdateSource() });
 			return;
 		}
+		// The answer to the request itself: the inputs behind it label nothing that follows.
+		this.#answerInputs = { senders: new Map(), mixed: false };
 		this.#candidate = { delegationId: pending.id, text, key, later: [] };
 	}
 
 	/** Tells the voice an answer no request awaits, for it to relay at the next natural pause. */
-	#deliverUpdate(text: string, key: string): void {
+	#deliverUpdate(text: string, key: string, source?: string): void {
 		if (this.#deliveredAnswers.has(key)) return;
 		this.#deliveredAnswers.add(key);
-		const update = prompt.render(agentUpdateTemplate, { message: text });
+		const update = prompt.render(agentUpdateTemplate, { message: text, source: source ?? this.#takeUpdateSource() });
 		for (const chunk of chunkLiveContext(update)) {
 			this.#queueSend(buildSessionContextAppend(chunk, "speakable"));
 		}
 		logger.info("Live update delivered", { chars: text.length });
+	}
+
+	/** Label of the one agent that alone fed the answer being produced, else ""; the inputs are consumed. */
+	#takeUpdateSource(): string {
+		const { senders, mixed } = this.#answerInputs;
+		const source = !mixed && senders.size === 1 ? [...senders.values()][0]! : "";
+		this.#answerInputs = { senders: new Map(), mixed: false };
+		return source;
 	}
 
 	/** Drops the final message the session retries, if it is the newest held one. */
@@ -1157,7 +1212,7 @@ export class LiveSessionController {
 	/** The answer first, then the run's later messages as updates in arrival order. */
 	#deliverCandidate(candidate: HeldAnswer, timing: "early" | "end"): void {
 		this.#deliverFinal(candidate.delegationId, candidate.text, candidate.key, timing);
-		for (const { text, key } of candidate.later) this.#deliverUpdate(text, key);
+		for (const { text, key, source } of candidate.later) this.#deliverUpdate(text, key, source);
 	}
 
 	#deliverAtEnd(messages: readonly AgentMessage[]): void {
@@ -1212,8 +1267,23 @@ export class LiveSessionController {
 		}
 	}
 
+	/** Forgets who fed the unfinished answer, but not that something did: the answer stays unattributable. */
+	#callerSpoke(): void {
+		const { senders: pending, mixed: pendingMixed } = this.#pendingInputs;
+		const { senders: answering, mixed: answeringMixed } = this.#answerInputs;
+		const hadInputs = pending.size > 0 || pendingMixed || answering.size > 0 || answeringMixed;
+		this.#clearUpdateInputs();
+		this.#pendingInputs.mixed = hadInputs;
+	}
+
+	#clearUpdateInputs(): void {
+		this.#pendingInputs = { senders: new Map(), mixed: false };
+		this.#answerInputs = { senders: new Map(), mixed: false };
+	}
+
 	/** Retires `delegationId` and every older pending delegation: the newest answer covers them. */
 	#retireThrough(delegationId: string): void {
+		this.#answerInputs = { senders: new Map(), mixed: false };
 		const index = this.#pendingDelegations.findIndex(entry => entry.id === delegationId);
 		this.#pendingDelegations.splice(0, index + 1);
 		this.#refreshAudioPhase();
