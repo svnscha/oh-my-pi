@@ -120,6 +120,14 @@ function clampLevel(level: number): number {
 	return Math.min(1, level);
 }
 
+/** A delegation that ran, with the caller input count when it was made and the answer it got, if any. */
+interface DelegationRecord {
+	id: string;
+	request: string;
+	userInputs: number;
+	answer?: string;
+}
+
 /** Comparable form of spoken text: case, punctuation, and spacing differ between transcript and request. */
 function normalizeSpeech(text: string): string {
 	return text
@@ -231,7 +239,12 @@ export class LiveSessionController {
 	#emittedInputLevel = -1;
 	#emittedOutputLevel = -1;
 	/** Delegations still awaiting their final answer, oldest first. */
-	readonly #pendingDelegations: { id: string; whileBusy: boolean }[] = [];
+	readonly #pendingDelegations: { id: string; whileBusy: boolean; duplicates: string[]; record: DelegationRecord }[] =
+		[];
+	/** The call's latest delegation that ran, for spotting a repeat the voice model sends by itself. */
+	#lastDelegation: DelegationRecord | undefined;
+	/** Caller inputs seen in this media session: every user transcript fragment and finished user turn. */
+	#userInputs = 0;
 	/** Pending delegation the streaming assistant message answers, snapshotted at its start. */
 	#answering: string | undefined;
 	/** Answer held for delivery when the run ends or pauses, unless a newer delegation retires it sooner. */
@@ -407,6 +420,8 @@ export class LiveSessionController {
 			this.#switchingRoute = true;
 			this.#refreshAudioPhase();
 			const retired = this.#pendingDelegations.splice(0).map(entry => entry.id);
+			// The new media session may reuse delegation ids and its own caller inputs are counted afresh.
+			this.#lastDelegation = undefined;
 			this.#answering = undefined;
 			this.#candidate = undefined;
 			logger.info("Live route switching", {
@@ -710,12 +725,14 @@ export class LiveSessionController {
 				logger.debug("Live server event ignored", { wireType: event.wireType });
 				break;
 			case "input_transcript.added":
+				if (event.item.text.trim()) this.#userInputs += 1;
 				this.#addTranscript("user", event.item.text);
 				break;
 			case "output_transcript.added":
 				this.#addTranscript("assistant", event.item.text);
 				break;
 			case "turn.done":
+				if (event.turn.role === "user" && event.turn.transcript.trim()) this.#userInputs += 1;
 				this.#finishTranscript(event.turn.role, event.turn.transcript);
 				break;
 			case "delegation.created":
@@ -822,6 +839,7 @@ export class LiveSessionController {
 		request = request.trim();
 		if (!request) return;
 		const delegationId = event.item.id;
+		if (this.#deduplicateDelegation(delegationId, request)) return;
 		// A request steered into a busy run is answered by the run's next message, not at its end.
 		const whileBusy = this.#session.isStreaming;
 		const details: LiveDelegationDetails = {
@@ -830,7 +848,13 @@ export class LiveSessionController {
 			...(whileBusy ? { whileBusy: true } : {}),
 		};
 		this.#session.activeVoiceCall = this.#callId;
-		this.#pendingDelegations.push({ id: delegationId, whileBusy });
+		const record: DelegationRecord = {
+			id: delegationId,
+			request: normalizeSpeech(request),
+			userInputs: this.#userInputs,
+		};
+		this.#lastDelegation = record;
+		this.#pendingDelegations.push({ id: delegationId, whileBusy, duplicates: [], record });
 		this.#refreshAudioPhase();
 		logger.info("Live delegation", {
 			delegationId,
@@ -852,6 +876,32 @@ export class LiveSessionController {
 				{ triggerTurn: true },
 			)
 			.catch(cause => this.#reportFailure(toError(cause)));
+	}
+
+	/**
+	 * Whether `request` repeats the call's latest delegation, with the same words and no caller input since: the
+	 * voice model delegating one utterance twice, not a caller asking again. Any other case runs the request, since
+	 * running a repeat is safe and suppressing a real request is not. A duplicate starts no agent turn. While the
+	 * earlier delegation is pending, the duplicate's id is folded into it and the answer goes out against the newest
+	 * id the voice holds. Once the earlier one was answered, that answer is sent again against the duplicate's id,
+	 * so the voice is not left waiting on it. An earlier delegation that ended without an answer of its own is no
+	 * basis for either.
+	 */
+	#deduplicateDelegation(delegationId: string, request: string): boolean {
+		const earlier = this.#lastDelegation;
+		if (!earlier || earlier.userInputs !== this.#userInputs || earlier.request !== normalizeSpeech(request)) {
+			return false;
+		}
+		const pending = this.#pendingDelegations.find(entry => entry.record === earlier);
+		if (pending) {
+			pending.duplicates.push(delegationId);
+			logger.info("Live delegation deduplicated", { delegationId, duplicateOf: earlier.id, state: "pending" });
+			return true;
+		}
+		if (earlier.answer === undefined) return false;
+		this.#sendFinal(delegationId, earlier.answer);
+		logger.info("Live delegation deduplicated", { delegationId, duplicateOf: earlier.id, state: "answered" });
+		return true;
 	}
 
 	/**
@@ -878,7 +928,12 @@ export class LiveSessionController {
 		if (role === "user") {
 			const awaiting = this.#awaitingRequestTurn;
 			this.#awaitingRequestTurn = undefined;
-			if (awaiting && normalizeSpeech(text) === awaiting.request) delegationId = awaiting.delegationId;
+			if (awaiting && normalizeSpeech(text) === awaiting.request) {
+				delegationId = awaiting.delegationId;
+				// The request's own late turn is no new caller input for that request, only for the others.
+				const owner = this.#lastDelegation;
+				if (owner?.id === delegationId) owner.userInputs = this.#userInputs;
+			}
 		}
 		this.#callTurns.push({ role, text });
 		if (this.#callTurns.length > CALL_TURNS_KEPT) this.#callTurns.splice(0, this.#callTurns.length - CALL_TURNS_KEPT);
@@ -1043,21 +1098,30 @@ export class LiveSessionController {
 	}
 
 	#deliverFinal(delegationId: string, text: string, key: string, timing: "early" | "end"): void {
+		const owner = this.#pendingDelegations.find(entry => entry.id === delegationId);
+		// The voice's newest id for the request: a duplicate folded into it, else the request's own.
+		const target = owner?.duplicates.at(-1) ?? delegationId;
 		if (!this.#deliveredAnswers.has(key)) {
 			this.#deliveredAnswers.add(key);
-			// Custom endpoints with a direct-TTS fast path speak the agent's already-spoken-prose
-			// reply immediately without a second LLM round-trip; Codex keeps its chunked context append.
-			if (this.#endpoint && text.length <= 600 && !text.includes("```")) {
-				this.#queueSend(buildResponseSpeak(text, delegationId));
-			} else {
-				const finalContext = prompt.render(agentFinalMessageTemplate, { message: text });
-				for (const chunk of chunkLiveContext(finalContext)) {
-					this.#queueSend(buildDelegationContextAppend(delegationId, chunk));
-				}
-			}
-			logger.info("Live delegation answered", { delegationId, chars: text.length, timing });
+			// Only the owner's own answer is replayable: older requests it retires got none of their own.
+			if (owner) owner.record.answer = text;
+			this.#sendFinal(target, text);
+			logger.info("Live delegation answered", { delegationId: target, chars: text.length, timing });
 		}
 		this.#retireThrough(delegationId);
+	}
+
+	#sendFinal(delegationId: string, text: string): void {
+		// Custom endpoints with a direct-TTS fast path speak the agent's already-spoken-prose
+		// reply immediately without a second LLM round-trip; Codex keeps its chunked context append.
+		if (this.#endpoint && text.length <= 600 && !text.includes("```")) {
+			this.#queueSend(buildResponseSpeak(text, delegationId));
+		} else {
+			const finalContext = prompt.render(agentFinalMessageTemplate, { message: text });
+			for (const chunk of chunkLiveContext(finalContext)) {
+				this.#queueSend(buildDelegationContextAppend(delegationId, chunk));
+			}
+		}
 	}
 
 	/** Retires `delegationId` and every older pending delegation: the newest answer covers them. */

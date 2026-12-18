@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `/live` voice calls running the same request twice when the voice model repeats a delegation before you speak again. The repeat now starts no second agent turn and receives the same answer as the first, as long as you said nothing in between. Anything you say between two identical requests, or any other request in between, makes the repeat run (#23343).
+
 ## [19.8.2] - 2026-12-18
 
 ### Added

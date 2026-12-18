@@ -379,3 +379,136 @@ describe("custom-endpoint Thinker controls, live state, direct TTS, and barge-in
 		expect(promptText).not.toContain("in auth and billing");
 	});
 });
+
+describe("live duplicate delegations", () => {
+	const finals = (sent: SentMessage[]) =>
+		sent
+			.filter(message => message.type === "delegation.context.append" && message.channel === undefined)
+			.map(message => [message.delegation_item_id, message.content?.[0]?.text]);
+
+	/** The run answers whatever is pending with `text` and ends. */
+	const reply = (call: Awaited<ReturnType<typeof startCall>>, text: string) => {
+		call.emit({ type: "agent_start" });
+		const message = assistant(text);
+		call.answer(message);
+		call.emit({ type: "agent_end", messages: [message] });
+	};
+
+	/** An unclaimed update queues behind every final, so awaiting it proves no further final follows. */
+	const drain = async (call: Awaited<ReturnType<typeof startCall>>, sendsBefore: number) => {
+		call.answer(assistant("Unrelated background note."));
+		await call.sends(sendsBefore + 1);
+	};
+
+	test("a repeat with no caller input in between starts no second agent turn and is answered once, on the newest id", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the build status");
+		call.delegate("d2", "check the build status.");
+		reply(call, "The build is green.");
+		await drain(call, 1);
+		await call.controller.stop();
+
+		expect(call.backendSees()).toHaveLength(1);
+		expect(finals(call.sent)).toEqual([["d2", expect.stringContaining("The build is green.")]]);
+	});
+
+	test("the request's own turn finishing late does not make a repeat a new ask", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the build status");
+		call.turn("user", "Check the build status.");
+		call.delegate("d2", "Check the build status");
+
+		expect(call.backendSees()).toHaveLength(1);
+		await call.controller.stop();
+	});
+
+	test("a repeat after the caller spoke again runs as its own request", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the build status");
+		call.turn("user", "Check the build status.");
+		call.turn("assistant", "Looking.");
+		call.turn("user", "Please check again.");
+		call.delegate("d2", "Check the build status");
+
+		expect(call.backendSees()).toHaveLength(2);
+		await call.controller.stop();
+	});
+
+	test("a bare answer repeating the previous bare answer is a new decision, even with identical transcripts", async () => {
+		const call = await startCall();
+		call.turn("assistant", "Keep the old config?");
+		call.turn("user", "Yes.");
+		call.delegate("d1", "Yes");
+		reply(call, "Next: delete the cache?");
+		call.turn("assistant", "Delete the cache?");
+		call.server({ type: "input_transcript.added", item: { text: "Yes." } });
+		call.turn("user", "Yes.");
+		call.delegate("d2", "Yes");
+
+		expect(call.backendSees()).toHaveLength(2);
+		await call.controller.stop();
+	});
+
+	test("a partial caller transcript alone already reopens the request", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the build status");
+		reply(call, "The build is green.");
+		call.server({ type: "input_transcript.added", item: { text: "check it" } });
+		call.delegate("d2", "Check the build status");
+
+		expect(call.backendSees()).toHaveLength(2);
+		await call.controller.stop();
+	});
+
+	test("another request's late turn counts as caller input for an earlier request", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the build status");
+		reply(call, "The build is green.");
+		call.delegate("d2", "Which port is it on");
+		call.turn("user", "Which port is it on?");
+		call.delegate("d3", "Check the build status");
+
+		expect(call.backendSees()).toHaveLength(3);
+		await call.controller.stop();
+	});
+
+	test("a repeat is not folded into an older request when another request came in between", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the build status");
+		call.delegate("d2", "Which port is it on");
+		call.delegate("d3", "Check the build status");
+
+		expect(call.backendSees()).toHaveLength(3);
+		await call.controller.stop();
+	});
+
+	test("an answer given to another request is never replayed for an earlier one", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Fix the login");
+		call.emit({ type: "agent_start" });
+		call.setBusy(true);
+		call.delegate("d2", "Which port");
+		call.answer(assistant("Port 8080."));
+		call.delegate("d3", "Fix the login");
+		await call.sends(1);
+		await call.controller.stop();
+
+		expect(call.backendSees()).toHaveLength(3);
+		expect(finals(call.sent)).toEqual([["d2", expect.stringContaining("Port 8080.")]]);
+	});
+
+	test("a repeat after the first was answered gets the same answer against its own id", async () => {
+		const call = await startCall();
+		call.delegate("d1", "Check the build status");
+		reply(call, "The build is green.");
+		call.delegate("d2", "Check the build status");
+		await drain(call, 2);
+		await call.controller.stop();
+
+		expect(call.backendSees()).toHaveLength(1);
+		expect(finals(call.sent)).toEqual([
+			["d1", expect.stringContaining("The build is green.")],
+			["d2", expect.stringContaining("The build is green.")],
+		]);
+	});
+});
