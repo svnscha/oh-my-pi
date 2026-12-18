@@ -632,4 +632,62 @@ describe("context held while the user speaks across a route switch", () => {
 		]);
 		await call.controller.stop();
 	});
+
+	test("a repeat arriving on media a queued switch is about to close is not folded and never reaches the next media", async () => {
+		const call = await startRoutedCall(HOST);
+		const gate1 = call.deferNextConnect();
+		const switching1 = call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		await settle();
+		const second = call.transports[1];
+		const gate2 = call.deferNextConnect();
+		const request = { type: "input_text" as const, text: "Main" };
+		second?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d1", content: [request] },
+		});
+		const switching2 = call.controller.switchRoute({ kind: "host", inputDevice: MAC_MIC.id });
+		// The voice of the closing media repeats the request, then the run ends before the connection is up.
+		second?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d2", content: [request] },
+		});
+		call.emit({ type: "agent_end", messages: [assistant("Fixed on main.")] });
+		gate1.resolve();
+		await settle();
+		gate2.resolve();
+		await switching1;
+		await switching2;
+		await settle();
+		const third = call.transports[2];
+		expect(contexts(second?.sent)).toEqual([]);
+		expect(contexts(third?.sent)).toEqual([
+			["session.context.append", undefined, expect.stringContaining("Fixed on main.")],
+		]);
+		await call.controller.stop();
+	});
+
+	test("a request id the old media used again on the new media is a new request there", async () => {
+		const call = await startRoutedCall(HOST);
+		const [first] = call.transports;
+		first?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d1", content: [{ type: "input_text", text: "Main" }] },
+		});
+		await call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		const second = call.transports[1];
+		second?.event({
+			type: "delegation.created",
+			item: { type: "delegation", target: "client", id: "d1", content: [{ type: "input_text", text: "Again" }] },
+		});
+		const progress = { ...assistant("Reading the file."), stopReason: "toolUse" as const };
+		call.emit({ type: "message_start", message: progress });
+		call.emit({ type: "message_end", message: progress });
+		call.emit({ type: "agent_end", messages: [assistant("Fixed on main.")] });
+		await settle();
+		expect(contexts(second?.sent)).toEqual([
+			["delegation.context.append", "d1", "Reading the file."],
+			["delegation.context.append", "d1", expect.stringContaining("Fixed on main.")],
+		]);
+		await call.controller.stop();
+	});
 });

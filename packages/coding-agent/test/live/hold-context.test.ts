@@ -44,6 +44,8 @@ async function startCall(settings: Record<string, unknown> = {}) {
 	let onEvent: ((event: LiveServerEvent) => void) | undefined;
 	let onSession: ((event: AgentSessionEvent) => void) | undefined;
 	const sent: { type: string; text: string; channel?: string }[] = [];
+	/** The request ids the voice received final answers against, in order. */
+	const finalTargets: string[] = [];
 	const controlResults: string[] = [];
 	let abortedProgress = "";
 	let abortedSpeech = "";
@@ -61,6 +63,9 @@ async function startCall(settings: Record<string, unknown> = {}) {
 				if (message.type === "control.result") controlResults.push(message.output);
 				if (message.type === "response.speak") sent.push({ type: message.type, text: message.text });
 				if (message.type !== "delegation.context.append" && message.type !== "session.context.append") return;
+				if (message.type === "delegation.context.append" && message.channel !== "commentary") {
+					finalTargets.push(message.delegation_item_id);
+				}
 				for (const content of message.content) {
 					sent.push({ type: message.type, text: content.text, channel: message.channel });
 				}
@@ -121,16 +126,18 @@ async function startCall(settings: Record<string, unknown> = {}) {
 		agent({ type: "message_start", message } as AgentSessionEvent);
 		agent({ type: "message_end", message } as AgentSessionEvent);
 	};
-	const delegate = (id: string) =>
+	// By default distinct per request: the same text with no caller input in between is a repeat.
+	const delegate = (id: string, text = `check ${id}`) =>
 		live({
 			type: "delegation.created",
-			// Distinct per request: the same text with no caller input in between is a repeat, answered once.
-			item: { type: "delegation", target: "client", id, content: [{ type: "input_text", text: `check ${id}` }] },
+			item: { type: "delegation", target: "client", id, content: [{ type: "input_text", text }] },
 		});
 	delegate("d1");
 	return {
 		controller,
 		sent,
+		finalTargets,
+		agent,
 		controlResults,
 		/** The progress text the aborted run still carries when it ends. */
 		setAbortedProgress: (text: string) => {
@@ -152,6 +159,7 @@ async function startCall(settings: Record<string, unknown> = {}) {
 		assistantSays: (text: string) => live({ type: "output_transcript.added", item: { text } }),
 		assistantDone: (transcript: string) => live({ type: "turn.done", turn: { role: "assistant", transcript } }),
 		assistantInterrupted: (heard: string) => live({ type: "turn.interrupted", heard_text: heard }),
+		streamMessage,
 		progress: (text: string) => streamMessage(assistant(text, "toolUse")),
 		answer: (text: string) =>
 			agent({ type: "agent_end", messages: [assistant(text, "stop") as AgentMessage] } as AgentSessionEvent),
@@ -395,6 +403,62 @@ test("new words in a partial transcript do extend the user's stale deadline", as
 	vi.advanceTimersByTime(USER_TURN_STALE_MS);
 	await drain();
 	expect(texts(call.sent)).toEqual([expect.stringContaining("Background news.")]);
+	await call.controller.stop();
+});
+
+test("a repeated request answered while the first answer is still held retargets that answer, once", async () => {
+	const call = await startCall();
+	call.answer("Done.");
+	await drain();
+	call.sent.length = 0;
+	call.finalTargets.length = 0;
+	call.assistantSays("Let me tell you");
+	call.update("Background news.");
+	call.delegate("d2", "Check the build");
+	call.answer("The build is green.");
+	// The same words, no caller input since: the voice's repeat, folded into the held answer.
+	call.delegate("d3", "Check the build");
+	await drain();
+	expect(call.sent).toEqual([]);
+	call.assistantDone("Let me tell you.");
+	vi.advanceTimersByTime(ASSISTANT_TURN_TAIL_MS);
+	await drain();
+	expect(call.sent.map(entry => [entry.type, entry.text])).toEqual([
+		["session.context.append", expect.stringContaining("Background news.")],
+		["delegation.context.append", expect.stringContaining("The build is green.")],
+	]);
+	expect(call.finalTargets).toEqual(["d3"]);
+	await call.controller.stop();
+});
+
+test("an abort keeps the update a finished run already produced for another agent's message", async () => {
+	const call = await startCall();
+	call.userSays("wait a moment");
+	call.streamMessage(assistant("Fixed.", "stop"));
+	call.agent({
+		type: "message_end",
+		message: {
+			role: "custom",
+			customType: "irc:incoming",
+			content: "ping",
+			display: true,
+			attribution: "agent",
+			details: { from: "peer-a", fromLabel: "Agent A" },
+			timestamp: 1,
+		},
+	} as AgentSessionEvent);
+	call.streamMessage(assistant("Reply to A.", "stop"));
+	call.setStreaming(true);
+	call.live({ type: "control.requested", call_id: "c1", control: { action: "abort" } });
+	await drain();
+	call.userDone("Wait a moment.");
+	vi.advanceTimersByTime(USER_TURN_MAX_HOLD_MS);
+	await drain();
+	// The aborted request's own answer is dropped; A's reply, with its label, stays.
+	expect(call.sent.map(entry => [entry.type, entry.text])).toEqual([
+		["session.context.append", expect.stringContaining("after a message from Agent A")],
+	]);
+	expect(call.sent[0]?.text).toContain("Reply to A.");
 	await call.controller.stop();
 });
 

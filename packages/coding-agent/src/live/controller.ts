@@ -133,12 +133,19 @@ function clampLevel(level: number): number {
 	return Math.min(1, level);
 }
 
+/** Generation of a request made on media that a queued route switch is about to close; never the current one. */
+const DOOMED_GENERATION = -1;
+
 /** A delegation that ran, with the caller input count when it was made and the answer it got, if any. */
 interface DelegationRecord {
 	id: string;
 	request: string;
 	userInputs: number;
+	/** The media generation (see {@link LiveSessionController.#mediaGeneration}) the voice holds this request on. */
+	generation: number;
 	answer?: string;
+	/** The id the answer went out, or is held, against: the newest id the voice holds for the request. */
+	answerTarget?: string;
 }
 
 /** Comparable form of spoken text: case, punctuation, and spacing differ between transcript and request. */
@@ -202,8 +209,8 @@ function isProgress(message: AssistantMessage): boolean {
  * label of the agent that fed it (`source`, empty if none), so the label survives the wait.
  */
 type HeldContext =
-	| { kind: "progress"; delegationId: string; text: string }
-	| { kind: "final"; delegationId: string; text: string; speak: boolean }
+	| { kind: "progress"; delegationId: string; text: string; generation: number }
+	| { kind: "final"; delegationId: string; text: string; speak: boolean; generation: number }
 	| { kind: "update"; text: string; source: string };
 
 /** Every delegation id the voice holds for these pending requests: their own and the duplicates folded into them. */
@@ -276,13 +283,20 @@ export class LiveSessionController {
 	 */
 	#switchesInFlight = 0;
 	/**
-	 * Requests of media that a route switch closed. State of held context, by kind:
-	 * - progress: dropped for an obsolete request (also on abort); kept for a current one;
-	 * - final: becomes a speakable update for an obsolete request (also when it arrives later); kept for a current one;
+	 * Identity of the media the voice's delegation ids live on: raised when a route switch begins and again when it
+	 * starts closing the old media. A request keeps the generation it was made on, so its ids never reach a later
+	 * media, and a reused id on new media is a different request. State of held context, by kind:
+	 * - progress: dropped once its generation is not the current one (also on abort);
+	 * - final: becomes a speakable update once its generation is not the current one, also when it arrives later;
 	 * - update: kept, and waits for quiet while a switch runs;
 	 * - on stop everything is dropped; a new call is a new controller with an empty hold.
 	 */
-	readonly #obsoleteDelegations = new Set<string>();
+	#mediaGeneration = 0;
+	/**
+	 * Route switches admitted that have not started closing the old media. A request made meanwhile is still on the
+	 * media about to close, so it gets {@link DOOMED_GENERATION}: whatever is sent for it becomes an update.
+	 */
+	#switchesWaiting = 0;
 	/** Rendered live instructions, shared by every Codex call of this session. */
 	#instructions = "";
 	/** The session's conversation before the call, seeding each of its Codex calls. */
@@ -503,21 +517,27 @@ export class LiveSessionController {
 			throw new Error("This live call's audio cannot move: its peer belongs to the caller");
 		}
 		this.#switchesInFlight += 1;
+		this.#switchesWaiting += 1;
 		// Everything pending now, and everything already answered but still held, belongs to the media about to close.
-		this.#retireMediaDelegations(requestIds(this.#pendingDelegations), true);
+		this.#retireMedia();
 		// Sends already queued go out on the old call first; ones queued meanwhile wait for the new one.
 		const previous = this.#sendChain;
 		const switching = (async () => {
 			await previous;
+			this.#switchesWaiting -= 1;
 			if (this.#stopped) return;
 			this.#switchingRoute = true;
 			this.#refreshAudioPhase();
+			// Requests made while the switch waited were still on the old media.
+			this.#retireMedia();
+			// A finished answer held for the run's end, and the run's updates, go to the hold before ownership is cleared.
+			const held = this.#candidate;
+			this.#candidate = undefined;
+			if (held) this.#deliverCandidate(held, "end");
 			const retired = requestIds(this.#pendingDelegations.splice(0));
 			// The new media session may reuse delegation ids and its own caller inputs are counted afresh.
 			this.#lastDelegation = undefined;
-			this.#retireMediaDelegations(retired);
 			this.#answering = undefined;
-			this.#candidate = undefined;
 			logger.info("Live route switching", {
 				from: this.#route ? describeLiveRoute(this.#route) : undefined,
 				to: describeLiveRoute(route),
@@ -552,15 +572,17 @@ export class LiveSessionController {
 		}
 	}
 
-	/** Marks requests of the closing media obsolete and converts what is held for them (see {@link #obsoleteDelegations}). */
-	#retireMediaDelegations(ids: readonly string[], includeHeld = false): void {
-		for (const id of ids) this.#obsoleteDelegations.add(id);
+	/** The generation a request made now belongs to (see {@link #switchesWaiting}). */
+	#requestGeneration(): number {
+		return this.#switchesWaiting > 0 ? DOOMED_GENERATION : this.#mediaGeneration;
+	}
+
+	/** Starts a new media generation and converts what is held for the media before it (see {@link #mediaGeneration}). */
+	#retireMedia(): void {
+		this.#mediaGeneration += 1;
 		this.#contextGate?.rewrite(held => {
 			const { item } = held;
 			if (item.kind === "update") return held;
-			// A request answered before the switch has left the pending list, but its held items still belong to the old media.
-			if (includeHeld) this.#obsoleteDelegations.add(item.delegationId);
-			else if (!this.#obsoleteDelegations.has(item.delegationId)) return held;
 			if (item.kind === "progress") return undefined;
 			return { item: { kind: "update", text: item.text, source: "" }, waitForQuiet: true };
 		});
@@ -893,11 +915,22 @@ export class LiveSessionController {
 							// promote their progress to a final answer. Held progress and replies for them are dropped
 							// (the safe choice over converting them); independent updates stay.
 							const aborted = new Set(requestIds(this.#pendingDelegations));
-							this.#pendingDelegations.length = 0;
+							const generation = this.#mediaGeneration;
+							// The run's finished answer and its updates reach the hold first; the aborted request's own
+							// reply is dropped below with its progress, the updates stay.
+							const finished = this.#candidate;
 							this.#candidate = undefined;
+							if (finished) this.#deliverCandidate(finished, "end");
+							this.#pendingDelegations.length = 0;
+							// A repeat of an aborted request is a new request, not a replay of its dropped answer.
+							this.#lastDelegation = undefined;
 							this.#answering = undefined;
 							this.#contextGate?.rewrite(held =>
-								held.item.kind !== "update" && aborted.has(held.item.delegationId) ? undefined : held,
+								held.item.kind !== "update" &&
+								held.item.generation === generation &&
+								aborted.has(held.item.delegationId)
+									? undefined
+									: held,
 							);
 							await this.#session.abort();
 							this.#activeTools.clear();
@@ -991,6 +1024,7 @@ export class LiveSessionController {
 			id: delegationId,
 			request: request,
 			userInputs: this.#userInputs,
+			generation: this.#requestGeneration(),
 		};
 		this.#lastDelegation = record;
 		this.#pendingDelegations.push({ id: delegationId, whileBusy, duplicates: [], record });
@@ -1030,7 +1064,13 @@ export class LiveSessionController {
 	 */
 	#deduplicateDelegation(delegationId: string, request: string): boolean {
 		const earlier = this.#lastDelegation;
-		if (!earlier || earlier.userInputs !== this.#userInputs || earlier.request !== request) {
+		// An earlier request on other media is gone with it: its ids mean nothing to the voice now.
+		if (
+			!earlier ||
+			earlier.userInputs !== this.#userInputs ||
+			earlier.request !== request ||
+			earlier.generation !== this.#mediaGeneration
+		) {
 			return false;
 		}
 		const pending = this.#pendingDelegations.find(entry => entry.record === earlier);
@@ -1040,8 +1080,29 @@ export class LiveSessionController {
 			return true;
 		}
 		if (earlier.answer === undefined) return false;
-		this.#sendFinal(delegationId, earlier.answer);
-		logger.info("Live delegation deduplicated", { delegationId, duplicateOf: earlier.id, state: "answered" });
+		// An answer still held is retargeted to the newest id in place: sending it again would answer twice.
+		let retargeted = false;
+		this.#contextGate?.rewrite(held => {
+			const { item } = held;
+			if (
+				retargeted ||
+				item.kind !== "final" ||
+				item.generation !== earlier.generation ||
+				item.delegationId !== earlier.answerTarget ||
+				item.text !== earlier.answer
+			) {
+				return held;
+			}
+			retargeted = true;
+			return { item: { ...item, delegationId }, waitForQuiet: held.waitForQuiet };
+		});
+		if (!retargeted) this.#sendFinal(delegationId, earlier.answer, earlier.generation);
+		earlier.answerTarget = delegationId;
+		logger.info("Live delegation deduplicated", {
+			delegationId,
+			duplicateOf: earlier.id,
+			state: retargeted ? "held" : "answered",
+		});
 		return true;
 	}
 
@@ -1226,7 +1287,12 @@ export class LiveSessionController {
 		}
 		if (continues) {
 			logger.debug("Live delegation progress", { delegationId: pending.id, chars: text.length });
-			this.#sendContext({ kind: "progress", delegationId: pending.id, text });
+			this.#sendContext({
+				kind: "progress",
+				delegationId: pending.id,
+				text,
+				generation: pending.record.generation,
+			});
 			return;
 		}
 		if (this.#pendingDelegations.at(-1) !== pending) {
@@ -1324,19 +1390,22 @@ export class LiveSessionController {
 		if (!this.#deliveredAnswers.has(key)) {
 			this.#deliveredAnswers.add(key);
 			// Only the owner's own answer is replayable: older requests it retires got none of their own.
-			if (owner) owner.record.answer = text;
-			this.#sendFinal(target, text);
+			if (owner) {
+				owner.record.answer = text;
+				owner.record.answerTarget = target;
+			}
+			this.#sendFinal(target, text, owner?.record.generation ?? this.#requestGeneration());
 			logger.info("Live delegation answered", { delegationId: target, chars: text.length, timing });
 		}
 		this.#retireThrough(delegationId);
 	}
 
 	/** Hands a final answer for `delegationId` to the voice, through the hold. */
-	#sendFinal(delegationId: string, text: string): void {
+	#sendFinal(delegationId: string, text: string, generation: number): void {
 		// Custom endpoints with a direct-TTS fast path speak the agent's already-spoken-prose
 		// reply immediately without a second LLM round-trip; Codex keeps its chunked context append.
 		const speak = this.#endpoint !== undefined && text.length <= 600 && !text.includes("```");
-		this.#sendContext({ kind: "final", delegationId, text, speak });
+		this.#sendContext({ kind: "final", delegationId, text, speak, generation });
 	}
 
 	/** Forgets who fed the unfinished answer, but not that something did: the answer stays unattributable. */
@@ -1439,8 +1508,8 @@ export class LiveSessionController {
 	 */
 	#sendContext(held: HeldContext): void {
 		let item = held;
-		if (item.kind !== "update" && this.#obsoleteDelegations.has(item.delegationId)) {
-			// The call this request belonged to is gone: its progress is dropped, its reply becomes an update.
+		if (item.kind !== "update" && item.generation !== this.#mediaGeneration) {
+			// The media this request belonged to is gone: its progress is dropped, its reply becomes an update.
 			if (item.kind === "progress") return;
 			item = { kind: "update", text: item.text, source: "" };
 		}
