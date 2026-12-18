@@ -65,6 +65,8 @@ describe("Frameless Bidi server events", () => {
 		expect(parseLiveServerEvent({ type: "rate_limits.updated", remaining: 3 })).toEqual({
 			type: "unknown",
 			wireType: "rate_limits.updated",
+			// Fork test build only: the logger sample of ignored events carries the raw payload.
+			payload: JSON.stringify({ type: "rate_limits.updated", remaining: 3 }),
 		});
 		expect(parseLiveServerEvent({ type: "output_audio.delta", audio: 12 })).toBeNull();
 		expect(parseLiveServerEvent({ type: "turn.done", turn: { role: "tool", transcript: "no" } })).toBeNull();
