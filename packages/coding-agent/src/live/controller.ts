@@ -59,6 +59,8 @@ const RECONNECT_MAX_TURNS = 40;
 const RECONNECT_MAX_CHARS = 12_000;
 /** This call's voice turns kept for a route switch. */
 const CALL_TURNS_KEPT = 64;
+/** Ended turn ids remembered to drop a repeated `turn.done`; the oldest is forgotten beyond it. */
+const FINISHED_TURN_IDS_KEPT = 32;
 
 /** Incremental or final transcript for one realtime conversational turn. */
 export interface LiveTranscript {
@@ -259,6 +261,13 @@ export class LiveSessionController {
 	#userTranscriptTurn = 0;
 	#assistantTranscriptTurn = 0;
 	#lastTranscript: LiveTranscript | undefined;
+	/** Each role's turn the server opened with `turn.created` and has not ended: its id and the text so far. */
+	readonly #openTurns: Record<LiveTranscript["role"], { id: string; text: string; shown: boolean } | undefined> = {
+		user: undefined,
+		assistant: undefined,
+	};
+	/** Ids of turns already ended by `turn.done`, so a repeated done does not end another turn; oldest first. */
+	readonly #finishedTurnIds = new Set<string>();
 	readonly #outputActivity = new OutputActivity(() =>
 		this.#guardEvent(() => {
 			if (this.#pendingDelegations.length === 0) this.#refreshAudioPhase();
@@ -715,8 +724,14 @@ export class LiveSessionController {
 			case "output_transcript.added":
 				this.#addTranscript("assistant", event.item.text);
 				break;
+			case "turn.created":
+				this.#openTurn(event.turn.id, event.turn.role, event.turn.transcript);
+				break;
+			case "turn.delta":
+				this.#extendTurn(event.turnId, event.delta);
+				break;
 			case "turn.done":
-				this.#finishTranscript(event.turn.role, event.turn.transcript);
+				this.#completeTurn(event.turn.id, event.turn.role, event.turn.transcript);
 				break;
 			case "delegation.created":
 				this.#handleDelegation(event);
@@ -781,6 +796,7 @@ export class LiveSessionController {
 	/** Records the exact prefix of an assistant utterance heard before barge-in. */
 	#handleTurnInterrupted(event: Extract<LiveServerEvent, { type: "turn.interrupted" }>): void {
 		const heard = event.heard_text.trim();
+		this.#openTurns.assistant = undefined;
 		if (heard) {
 			this.#storeTranscript("assistant", heard, true);
 			this.#recordTurn("assistant", `${heard} [interrupted]`);
@@ -1087,6 +1103,63 @@ export class LiveSessionController {
 			next = current + text;
 		}
 		this.#storeTranscript(role, next, false);
+	}
+
+	/** Opens the role's turn the server announced; a previous open turn of the role whose `turn.done` never came is abandoned. */
+	#openTurn(id: string, role: LiveTranscript["role"], text: string): void {
+		this.#openTurns[role] = { id, text: "", shown: false };
+		this.#extendTurn(id, text);
+	}
+
+	/** Appends a fragment to its open turn and shows the cumulative text; deltas of other turns are ignored. */
+	#extendTurn(id: string, fragment: string): void {
+		const role = (["user", "assistant"] as const).find(candidate => this.#openTurns[candidate]?.id === id);
+		const open = role && this.#openTurns[role];
+		if (!role || !open) return;
+		open.text += fragment;
+		const text = open.text.trim();
+		if (!text) return;
+		if (!open.shown) {
+			open.shown = true;
+			this.#startTranscriptTurn(role);
+		}
+		this.#storeTranscript(role, text, false);
+	}
+
+	/**
+	 * Ends a turn with the server's text. A done for the role's open turn is authoritative (its text wins, an empty
+	 * one falls back to the accumulated text). A done for any other turn never touches the open one: a repeat of a
+	 * finished turn is dropped, a turn abandoned by a newer one is only recorded.
+	 */
+	#completeTurn(id: string | undefined, role: LiveTranscript["role"], text: string): void {
+		const open = this.#openTurns[role];
+		if (id !== undefined && this.#finishedTurnIds.has(id)) return;
+		const final = text.trim();
+		const accumulated = open?.text.trim() ?? "";
+		const matches =
+			open !== undefined &&
+			(id !== undefined ? open.id === id : accumulated.startsWith(final) || final.startsWith(accumulated));
+		if (!open || !matches) {
+			if (id !== undefined) this.#rememberFinished(id);
+			if (!open) this.#finishTranscript(role, text);
+			else if (final) this.#recordTurn(role, final);
+			return;
+		}
+		this.#openTurns[role] = undefined;
+		this.#rememberFinished(open.id);
+		const finished = final || accumulated;
+		if (!finished) return;
+		if (!open.shown) this.#startTranscriptTurn(role);
+		this.#storeTranscript(role, finished, true);
+		this.#recordTurn(role, finished);
+	}
+
+	#rememberFinished(id: string): void {
+		this.#finishedTurnIds.add(id);
+		if (this.#finishedTurnIds.size > FINISHED_TURN_IDS_KEPT) {
+			const oldest = this.#finishedTurnIds.values().next().value;
+			if (oldest !== undefined) this.#finishedTurnIds.delete(oldest);
+		}
 	}
 
 	#finishTranscript(role: LiveTranscript["role"], text: string): void {
