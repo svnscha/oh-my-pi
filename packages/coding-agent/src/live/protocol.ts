@@ -105,7 +105,7 @@ export type LiveServerEvent =
 	| { type: "control.requested"; call_id: string; control: LiveControlAction }
 	| { type: "turn.interrupted"; heard_text: string; full_text?: string }
 	| { type: "error"; message: string }
-	| { type: "unknown"; wireType: string };
+	| { type: "unknown"; wireType: string; payload?: string };
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -275,7 +275,7 @@ export function parseLiveServerEvent(payload: unknown): LiveServerEvent | null {
 		case "error":
 			return parseErrorEvent(parsed);
 		default:
-			return { type: "unknown", wireType: parsed.type };
+			return { type: "unknown", wireType: parsed.type, payload: JSON.stringify(parsed).slice(0, 600) };
 	}
 }
 

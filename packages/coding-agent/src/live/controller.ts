@@ -696,6 +696,8 @@ export class LiveSessionController {
 		}
 	}
 
+	#ignoredTurnEvents = new Map<string, number>();
+
 	#handleLiveEvent(event: LiveServerEvent): void {
 		switch (event.type) {
 			case "session.started":
@@ -708,6 +710,14 @@ export class LiveSessionController {
 				break;
 			case "unknown":
 				logger.debug("Live server event ignored", { wireType: event.wireType });
+				// Fork test build only: sample the raw shape of ignored turn events once per type and every 200th.
+				if (event.payload && event.wireType.startsWith("turn.")) {
+					const seen = (this.#ignoredTurnEvents.get(event.wireType) ?? 0) + 1;
+					this.#ignoredTurnEvents.set(event.wireType, seen);
+					if (seen <= 8 || seen % 200 === 0) {
+						logger.info("Live turn event sample", { wireType: event.wireType, seen, payload: event.payload });
+					}
+				}
 				break;
 			case "input_transcript.added":
 				this.#addTranscript("user", event.item.text);
