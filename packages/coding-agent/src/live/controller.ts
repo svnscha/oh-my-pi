@@ -236,6 +236,8 @@ export class LiveSessionController {
 	#answering: string | undefined;
 	/** Answer held for delivery when the run ends or pauses, unless a newer delegation retires it sooner. */
 	#candidate: { delegationId: string; text: string; key: string } | undefined;
+	/** Sender of the newest inter-agent message since the user last spoke or an update went out; labels the next update. */
+	#updateSource: string | undefined;
 	/** {@link answerKey}s of assistant messages already delivered as final answers. */
 	readonly #deliveredAnswers = new Set<string>();
 	/** Finished voice turns since the previous delegation. */
@@ -943,6 +945,20 @@ export class LiveSessionController {
 			this.#pushLiveState();
 			return;
 		}
+		if (event.type === "message_end" && event.message.role === "user") {
+			this.#updateSource = undefined;
+			return;
+		}
+		if (
+			event.type === "message_end" &&
+			event.message.role === "custom" &&
+			event.message.customType === "irc:incoming"
+		) {
+			const details = event.message.details as { from?: unknown; fromLabel?: unknown } | undefined;
+			const from = details?.fromLabel || details?.from;
+			if (typeof from === "string" && from) this.#updateSource = from;
+			return;
+		}
 		if (event.type === "message_start" && event.message.role === "assistant") {
 			this.#startAnswer();
 			return;
@@ -1010,7 +1026,9 @@ export class LiveSessionController {
 	#deliverUpdate(text: string, key: string): void {
 		if (this.#deliveredAnswers.has(key)) return;
 		this.#deliveredAnswers.add(key);
-		const update = prompt.render(agentUpdateTemplate, { message: text });
+		const source = this.#updateSource ?? "";
+		this.#updateSource = undefined;
+		const update = prompt.render(agentUpdateTemplate, { message: text, source });
 		for (const chunk of chunkLiveContext(update)) {
 			this.#queueSend(buildSessionContextAppend(chunk, "speakable"));
 		}

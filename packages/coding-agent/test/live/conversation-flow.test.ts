@@ -251,6 +251,58 @@ describe("live answers while work runs in the background", () => {
 		expect(call.sent[1]?.content?.map(part => part.text).join("")).toContain("All 412 tests passed.");
 	});
 
+	test("an update says it is a session notice, not the caller's words, and names the agent that messaged the session", async () => {
+		const call = await startCall();
+		call.emit({ type: "agent_start" });
+		const incoming = {
+			role: "custom",
+			customType: "irc:incoming",
+			content: "ping",
+			details: { id: "m1", from: "peer-7", message: "ping" },
+			display: false,
+			attribution: "agent",
+			timestamp: ++clock,
+		} as AgentMessage;
+		call.emit({ type: "message_start", message: incoming });
+		call.emit({ type: "message_end", message: incoming });
+		call.answer(assistant("The reviewer found two issues."));
+		await call.sends(1);
+		await call.controller.stop();
+
+		const text = call.sent[0]?.content?.map(part => part.text).join("") ?? "";
+		expect(text).toContain("Notice from the session, from peer-7:");
+		expect(text).toContain("not something the user said");
+		expect(text).toContain("The reviewer found two issues.");
+	});
+
+	test("an update without a known source renders no dangling placeholder, and a caller turn clears an earlier source", async () => {
+		const call = await startCall();
+		call.emit({ type: "agent_start" });
+		const incoming = {
+			role: "custom",
+			customType: "irc:incoming",
+			content: "ping",
+			details: { id: "m1", from: "peer-7", message: "ping" },
+			display: false,
+			attribution: "agent",
+			timestamp: ++clock,
+		} as AgentMessage;
+		call.emit({ type: "message_end", message: incoming });
+		call.emit({
+			type: "message_end",
+			message: { role: "user", content: "Check the build", attribution: "user", timestamp: ++clock } as AgentMessage,
+		});
+		call.answer(assistant("The build is green."));
+		await call.sends(1);
+		await call.controller.stop();
+
+		const text = call.sent[0]?.content?.map(part => part.text).join("") ?? "";
+		expect(text).toContain("Notice from the session: work you started");
+		expect(text).not.toContain("peer-7");
+		expect(text).not.toContain("{{");
+		expect(text).not.toContain("{%");
+	});
+
 	test("a request arriving mid-run is answered by the run's next words, even from a tool-calling message", async () => {
 		const call = await startCall();
 		call.delegate("d1", "Fix the flaky login test");

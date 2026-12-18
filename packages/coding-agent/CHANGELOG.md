@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Updates the voice relays during a `/live` call now say they are a notice from the session, name the agent that messaged the session when known, and state they are not something you said, so the voice no longer takes them as your words or agreement ([#23343](https://github.com/can1357/oh-my-pi/issues/23343)).
+
 ## [19.8.2] - 2026-12-18
 
 ### Added
