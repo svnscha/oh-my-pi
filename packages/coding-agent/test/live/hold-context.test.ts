@@ -101,6 +101,7 @@ async function startCall(settings: Record<string, unknown> = {}, options?: { hos
 				messages: [assistant(abortedProgress, "toolUse"), assistant("", "aborted")],
 			} as AgentSessionEvent);
 		},
+		peekPendingInvoker: () => undefined,
 		sessionManager: { appendCustomEntry: () => "" },
 		subscribe: (listener: (event: AgentSessionEvent) => void) => {
 			onSession = listener;
@@ -529,13 +530,32 @@ test("aborting foreign work keeps the answered request replayable for its repeat
 test("an abort never sends the answer it cancels, even when nothing holds it back", async () => {
 	const call = await startCall();
 	call.streamMessage(assistant("Fixed.", "stop"));
+	call.streamMessage(assistant("Reply to A.", "stop"));
 	call.setStreaming(true);
 	call.live({ type: "control.requested", call_id: "c1", control: { action: "abort" } });
 	await drain();
-	call.agent({ type: "agent_end", messages: [assistant("Fixed.", "stop") as AgentMessage] } as AgentSessionEvent);
-	await drain();
+	// The cancelled answer is dropped; the run's later message, a reply to another agent, still goes out.
 	expect(call.finalTargets).toEqual([]);
-	expect(call.sent).toEqual([]);
+	expect(call.sent.map(entry => entry.type)).toEqual(["session.context.append"]);
+	expect(call.sent[0]?.text).toContain("Reply to A.");
+	await call.controller.stop();
+});
+
+test("an abort keeps the update a finished run already produced for another agent's message", async () => {
+	const call = await startCall();
+	call.userSays("wait a moment");
+	call.streamMessage(assistant("Fixed.", "stop"));
+	call.streamMessage(assistant("Reply to A.", "stop"));
+	call.setStreaming(true);
+	call.live({ type: "control.requested", call_id: "c1", control: { action: "abort" } });
+	await drain();
+	call.userDone("Wait a moment.");
+	vi.advanceTimersByTime(USER_TURN_MAX_HOLD_MS);
+	await drain();
+	// The aborted request's own answer is dropped; the later reply stays.
+	expect(call.sent.map(entry => [entry.type, entry.text])).toEqual([
+		["session.context.append", expect.stringContaining("Reply to A.")],
+	]);
 	await call.controller.stop();
 });
 
@@ -676,6 +696,25 @@ test("a busy run's held final is sent before the idle stop, with the deferral us
 	expect(call.controller.endedIdleAfterMinutes).toBe(1);
 	expect(texts(call.sent)).toEqual([expect.stringContaining("First news."), expect.stringContaining("Busy reply.")]);
 	expect(call.closedAfter).toEqual([2]);
+});
+
+test("an answer held until its run ends is delivered before the idle stop", async () => {
+	const call = await startCall({ "live.idleStopMinutes": 1 }, { host: true });
+	// The request is pending and its run streams an answer but never ends: the agent holds the call until 180 s.
+	call.setStreaming(true);
+	vi.advanceTimersByTime(100_000);
+	call.update("The run's answer.");
+	await drain();
+	expect(call.sent).toEqual([]);
+	vi.advanceTimersByTime(80_000);
+	await drain();
+	// The first wake at the end of the hold delivers the answer and waits one step; the call is still up.
+	expect(texts(call.sent)).toEqual([expect.stringContaining("The run's answer.")]);
+	expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+	vi.advanceTimersByTime(USER_TURN_HOLD_MS);
+	await drain();
+	expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	expect(call.closedAfter).toEqual([1]);
 });
 
 test("held updates are dropped when the call ends", async () => {
