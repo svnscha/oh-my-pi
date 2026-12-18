@@ -40,6 +40,12 @@ export type AgentSessionEvent =
 			 * work (a background job, child agent or peer message; see {@link WakeSources}).
 			 */
 			awaiting: boolean;
+			/**
+			 * True when the session continues for an unrelated notice (leftover processes, stalled
+			 * waiters) and the model's finished answer stays valid. Absent for continuations that redo
+			 * the work (retry, reminders, hook turns), which invalidate it. In-process only: not on the wires.
+			 */
+			answerStands?: true;
 	  }
 	| {
 			type: "auto_compaction_start";

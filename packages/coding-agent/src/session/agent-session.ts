@@ -969,7 +969,7 @@ const noOpUIContext = createNoOpUIContext(() => false);
 type AgentEndEvent = Extract<AgentEvent, { type: "agent_end" }>;
 
 /** How a model loop's routing ends it; see {@link AgentSession} `#endLoop`. */
-type LoopEndOptions = { continuing?: boolean };
+type LoopEndOptions = { continuing?: boolean; answerStands?: boolean };
 
 /** A model loop's end, held while its run stays open; see {@link AgentSession} `#endLoop`. */
 interface LoopEnd {
@@ -978,6 +978,8 @@ interface LoopEnd {
 	readonly activeMessages: AgentMessage[];
 	/** The model finished its turn (`agent_pause.yielded`). */
 	readonly yielded: boolean;
+	/** The continuation is an unrelated notice and the model's answer stays valid (`agent_pause.answerStands`). */
+	readonly answerStands: boolean;
 	/** `agent_pause` was emitted for this loop. */
 	paused: boolean;
 }
@@ -6713,7 +6715,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						automaticContinuationBlocked: compactionResult.automaticContinuationBlocked === true,
 					});
 					this.#recovery.resolveRetry();
-					endLoop(compactionResult.continuationScheduled ? { continuing: true } : undefined);
+					// A queued follow-up alone resumes the run: the model's finished answer stays valid.
+					endLoop(
+						compactionResult.continuationScheduled
+							? { continuing: true, answerStands: this.agent.hasQueuedMessages() }
+							: undefined,
+					);
 					return;
 				}
 			}
@@ -6854,7 +6861,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// here would race the retry, auto-continue prompt, queued-message drain, or
 			// the explicit pause that is preventing a compaction loop.
 			if (compactionResult.continuationScheduled || compactionResult.automaticContinuationBlocked) {
-				endLoop(compactionResult.continuationScheduled ? { continuing: true } : undefined);
+				// A queued follow-up alone resumes the run: the model's finished answer stays valid.
+				endLoop(
+					compactionResult.continuationScheduled
+						? { continuing: true, answerStands: this.agent.hasQueuedMessages() }
+						: undefined,
+				);
 				return;
 			}
 			// A capped empty stop still has stopReason "stop"; built-in reminders
@@ -6877,14 +6889,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				if (await this.#leftoverProcesses.remind()) {
 					this.#scheduleAgentContinue({ source: "leftover-processes", generation: this.#promptGeneration });
-					endLoop({ continuing: true });
+					endLoop({ continuing: true, answerStands: true });
 					return;
 				}
 				// Ahead of the wake-source pause and the stop hooks: agents blocked on this one stay
 				// blocked once nothing wakes it (a subagent's job that waits on it included).
 				if (this.#continueForStalledWaiters()) {
 					maintenanceRoute("stalled-waiters-notice");
-					endLoop({ continuing: true });
+					endLoop({ continuing: true, answerStands: true });
 					return;
 				}
 			}
@@ -7473,7 +7485,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A loop whose start was never observed (it began while the agent was disconnected)
 		// still belongs to a run that must end.
 		this.#openRun();
-		const end: LoopEnd = { event, activeMessages, yielded: !options?.continuing, paused: false };
+		const end: LoopEnd = {
+			event,
+			activeMessages,
+			yielded: !options?.continuing,
+			answerStands: options?.answerStands === true,
+			paused: false,
+		};
 		this.#loopEnd = end;
 		if (options?.continuing) this.#pauseLoop(end);
 		this.#scheduleRunCheck();
@@ -7495,6 +7513,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			messages: end.event.messages,
 			yielded: end.yielded,
 			awaiting,
+			...(end.answerStands ? { answerStands: true as const } : {}),
 		}).catch(error => logger.warn("agent_pause session event emission failed", { error: String(error) }));
 		void this.#notifyExtensionsLoopEnd(end.activeMessages, { awaiting });
 	}
@@ -7555,13 +7574,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			event: { type: "agent_end", messages: [] },
 			activeMessages: [...this.agent.state.messages],
 			yielded: true,
+			answerStands: false,
 			paused: false,
 		};
 		// An agent may start blocking on this one after its loop stopped (a paused run): the
 		// stall guard's notice turn then continues the run, as at the loop's end.
 		if (this.#lastTurnSettledCleanly() && this.#continueForStalledWaiters()) {
 			// A stop-time notice, not outside work, resumes the run.
-			if (!this.#loopEnd.paused) this.#loopEnd = { ...this.#loopEnd, yielded: false };
+			if (!this.#loopEnd.paused) this.#loopEnd = { ...this.#loopEnd, yielded: false, answerStands: true };
 			this.#pauseLoop(this.#loopEnd);
 			return;
 		}

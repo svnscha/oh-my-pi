@@ -957,6 +957,19 @@ describe("AgentSession auto-compaction queue resume", () => {
 		expectThresholdCompaction();
 	});
 
+	it("keeps a clean answer valid when threshold compaction only resumes a queued follow-up", async () => {
+		setupGoalThreshold();
+		const pauses: { yielded: boolean; answerStands?: true }[] = [];
+		session.subscribe(event => {
+			if (event.type === "agent_pause") pauses.push({ yielded: event.yielded, answerStands: event.answerStands });
+		});
+		session.agent.followUp({ role: "user", content: "next question", timestamp: Date.now() });
+		emitTurn(assistant(text("Done."), "stop", OVER_THRESHOLD));
+		await session.waitForIdle();
+		expectThresholdCompaction();
+		expect(pauses).toContainEqual({ yielded: false, answerStands: true });
+	});
+
 	it("runs active-goal threshold compaction after yield followed by a trailing empty stop", async () => {
 		const debugSpy = vi.spyOn(logger, "debug").mockImplementation(() => {});
 		activateGoal();
