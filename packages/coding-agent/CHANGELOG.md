@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Live voice sessions hold delegated results, progress and updates from background agents while you speak, and send them in arrival order 700 ms after your turn ends (3 s after your last words without a turn end, 15 s at most), so the voice answers what you said instead of reading out a result over you. Updates also wait until the voice has stopped speaking (judged from its audio, or from its transcript turns when the caller owns the audio). A reply still held when the audio route switches is sent as an update, and progress held for an aborted request is dropped. Set `live.holdContextWhileUserSpeaks` to `false` to send them at once ([#23343](https://github.com/can1357/oh-my-pi/issues/23343)).
+
 ## [19.8.2] - 2026-12-18
 
 ### Added
