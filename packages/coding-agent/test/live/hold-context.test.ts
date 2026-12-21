@@ -316,6 +316,25 @@ test("new words of a later turn open the gate again after an earlier turn finish
 	await call.controller.stop();
 });
 
+test("a distinct turn with the same words as an unfinished one opens the gate again", async () => {
+	const call = await startCall();
+	call.answer("Done.");
+	await drain();
+	call.sent.length = 0;
+	call.live({ type: "turn.created", turn: { id: "u1", role: "user", transcript: "Yes" } });
+	vi.advanceTimersByTime(USER_TURN_STALE_MS + 1);
+	await drain();
+	call.live({ type: "turn.created", turn: { id: "u2", role: "user", transcript: "Yes" } });
+	call.update("Background news.");
+	vi.advanceTimersByTime(USER_TURN_STALE_MS - 1);
+	await drain();
+	expect(call.sent).toEqual([]);
+	vi.advanceTimersByTime(1);
+	await drain();
+	expect(texts(call.sent)).toEqual([expect.stringContaining("Background news.")]);
+	await call.controller.stop();
+});
+
 test("results, progress and updates keep their arrival order across the hold", async () => {
 	const call = await startCall();
 	call.userSays("hold on");

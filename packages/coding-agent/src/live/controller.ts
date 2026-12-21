@@ -405,6 +405,8 @@ export class LiveSessionController {
 	#userTranscriptFinal = false;
 	#assistantTranscriptFinal = false;
 	#userTranscriptTurn = 0;
+	/** The user transcript turn whose partial words last opened the gate. */
+	#userSpeechTurn = 0;
 	#assistantTranscriptTurn = 0;
 	#lastTranscript: LiveTranscript | undefined;
 	/** `live.idleStopMinutes` for this call; 0 until it connects, and for a caller-owned peer. */
@@ -1151,7 +1153,8 @@ export class LiveSessionController {
 	/**
 	 * Whether `request` repeats the call's latest delegation, with exactly the same text and no caller input event since
 	 * (new words of a partial user transcript, a finished user turn or a barge-in, even an empty one, count as
-	 * input; a partial that repeats the words already stored does not): the voice model
+	 * input; a partial that repeats the words already stored in the same turn does not, one that repeats a finished
+	 * turn's words does): the voice model
 	 * delegating one utterance twice, not a caller asking again. Every other case runs the request, since running a
 	 * repeat is safe and suppressing a real request is not. A caller turn finishing late, after its own
 	 * delegation, also counts as input: the repeat then runs. A duplicate starts no agent turn. While the
@@ -1556,7 +1559,13 @@ export class LiveSessionController {
 			this.#startTranscriptTurn(role);
 			next = text;
 		} else if (wasFinal) {
-			if (text === current || current.endsWith(text)) return;
+			if (text === current || current.endsWith(text)) {
+				// A late repeat of the finished turn or a new turn with the same short words (a bare "yes"): nothing
+				// tells them apart here, and counting only makes a repeated delegation run, which is safe. The gate
+				// is not opened, since a late repeat would hold context for nothing.
+				if (role === "user") this.#userInputs += 1;
+				return;
+			}
 			this.#startTranscriptTurn(role);
 			next = text;
 		} else if (text.startsWith(current)) {
@@ -1642,11 +1651,15 @@ export class LiveSessionController {
 		const turn = role === "user" ? this.#userTranscriptTurn : this.#assistantTranscriptTurn;
 		if (role === "user") {
 			// New words of the caller, from any provider event that stores a partial transcript: the user's turn is
-			// open, so context for the voice is held, and the input counts for the duplicate check. An unchanged
-			// partial is neither: it extends nothing and is no new input.
-			if (!final && (this.#userTranscriptFinal || this.#userTranscript !== normalized)) {
-				this.#userInputs += 1;
-				this.#contextGate?.speaking();
+			// open, so context for the voice is held, and the input counts for the duplicate check. A partial that
+			// repeats the stored words of the same turn is neither; the same words in a new turn (a different
+			// `#userTranscriptTurn`) are new speech.
+			if (!final) {
+				if (this.#userTranscriptFinal || this.#userTranscript !== normalized || turn !== this.#userSpeechTurn) {
+					this.#userInputs += 1;
+					this.#contextGate?.speaking();
+				}
+				this.#userSpeechTurn = turn;
 			}
 			this.#userTranscript = normalized;
 			this.#userTranscriptFinal = final;
