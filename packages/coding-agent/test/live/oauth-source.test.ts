@@ -9,6 +9,7 @@ function controller(source?: OAuthAccessSource, fallback?: OAuthAccessSource) {
 	const session = {
 		settings: Settings.isolated(),
 		sessionId: "voice-context-a",
+		messages: [],
 		modelRegistry: {
 			authStorage: {
 				credentials: { hasOAuth: () => true },
