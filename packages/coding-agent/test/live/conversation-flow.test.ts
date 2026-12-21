@@ -1685,6 +1685,17 @@ describe("live duplicate delegations", () => {
 		await call.controller.stop();
 	});
 
+	test("a distinct turn with the same words as an unfinished one is new caller input", async () => {
+		const call = await startCall();
+		call.created("u1", "user", "Yes");
+		call.delegate("d1", "Yes");
+		call.created("u2", "user", "Yes");
+		call.delegate("d2", "Yes");
+
+		expect(call.backendSees()).toHaveLength(2);
+		await call.controller.stop();
+	});
+
 	test("a growing partial caller transcript is new input at every step", async () => {
 		const call = await startCall();
 		call.server({ type: "input_transcript.added", item: { text: "check" } });
