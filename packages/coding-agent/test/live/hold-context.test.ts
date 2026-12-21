@@ -294,6 +294,22 @@ test("an update is held while the user speaks and sent after the quiet window", 
 	await call.controller.stop();
 });
 
+test("an assistant turn that arrives as partial turn events holds updates on a caller-owned peer", async () => {
+	const call = await startCall();
+	call.answer("Done.");
+	await drain();
+	call.sent.length = 0;
+	call.live({ type: "turn.created", turn: { id: "a1", role: "assistant", transcript: "Sure, let me" } });
+	call.update("Background news.");
+	vi.advanceTimersByTime(ASSISTANT_TURN_STALE_MS - 1);
+	await drain();
+	expect(call.sent).toEqual([]);
+	vi.advanceTimersByTime(1);
+	await drain();
+	expect(texts(call.sent)).toEqual([expect.stringContaining("Background news.")]);
+	await call.controller.stop();
+});
+
 test("new words of a later turn open the gate again after an earlier turn finished", async () => {
 	const call = await startCall();
 	call.answer("Done.");

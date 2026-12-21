@@ -1326,6 +1326,20 @@ describe("idle stop (live.idleStopMinutes)", () => {
 		expect(call.controller.endedIdleAfterMinutes).toBe(1);
 	});
 
+	test("words that arrive as partial turns restart the countdown like any other speech", async () => {
+		vi.useFakeTimers();
+		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });
+
+		vi.advanceTimersByTime(MINUTE - 1_000);
+		call.created("u1", "user", "Are the");
+		vi.advanceTimersByTime(MINUTE - 1_000);
+		call.delta("u1", " tests done");
+		vi.advanceTimersByTime(MINUTE - 1);
+		expect(call.controller.endedIdleAfterMinutes).toBeUndefined();
+		vi.advanceTimersByTime(1);
+		expect(call.controller.endedIdleAfterMinutes).toBe(1);
+	});
+
 	test("empty transcripts and turns do not restart the countdown", async () => {
 		vi.useFakeTimers();
 		const call = await startCall([], { route: "host", settings: { "live.idleStopMinutes": 1 } });

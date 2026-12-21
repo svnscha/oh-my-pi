@@ -94,7 +94,10 @@ function isCallActivity(event: LiveServerEvent): boolean {
 		case "output_transcript.added":
 			return event.item.text.trim() !== "";
 		case "turn.done":
+		case "turn.created":
 			return event.turn.transcript.trim() !== "";
+		case "turn.delta":
+			return event.delta.trim() !== "";
 		case "output_audio.delta":
 			return event.audio !== "";
 		case "turn.interrupted":
@@ -946,7 +949,6 @@ export class LiveSessionController {
 				this.#addTranscript("user", event.item.text);
 				break;
 			case "output_transcript.added":
-				if (this.#sdpOffer !== undefined && event.item.text) this.#assistantActivity.speaking();
 				this.#addTranscript("assistant", event.item.text);
 				break;
 			case "turn.created":
@@ -1668,6 +1670,9 @@ export class LiveSessionController {
 			this.#userTranscript = normalized;
 			this.#userTranscriptFinal = final;
 		} else {
+			// A caller-owned peer's audio is invisible here, so its assistant transcript fragments, from any provider
+			// event that stores a partial one, are the only sign the voice is speaking: updates wait for it.
+			if (!final && this.#sdpOffer !== undefined) this.#assistantActivity.speaking();
 			this.#assistantTranscript = normalized;
 			this.#assistantTranscriptFinal = final;
 		}
