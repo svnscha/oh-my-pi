@@ -4,7 +4,7 @@ name: omp test build (windows-x64)
 # Never part of an upstream pull request.
 on:
    push:
-      branches: [build/omp-test]
+      branches: [build/omp-test, build/omp-test-2]
    workflow_dispatch:
 
 permissions:
