@@ -1,0 +1,48 @@
+name: omp test build (windows-x64)
+
+# Fork-only: builds a standalone omp.exe from this branch with the release native addon from npm.
+# Never part of an upstream pull request.
+on:
+   push:
+      branches: [build/omp-test, build/omp-test-2, build/omp-test-3]
+   workflow_dispatch:
+
+permissions:
+   contents: read
+
+jobs:
+   windows-x64:
+      runs-on: ubuntu-22.04
+      steps:
+         - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+         - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+           with:
+              bun-version: 1.4.5
+         - run: bun install --frozen-lockfile
+         - name: Fetch the release native addon for win32-x64
+           run: |
+              set -euo pipefail
+              version="$(node -p "require('./packages/natives/package.json').version")"
+              echo "version=$version"
+              cd "$RUNNER_TEMP"
+              npm pack "@oh-my-pi/pi-natives-win32-x64@$version"
+              tar -xzf oh-my-pi-pi-natives-win32-x64-*.tgz
+              cp package/pi_natives.win32-x64.node "$GITHUB_WORKSPACE/packages/natives/native/pi_natives.win32-x64.node"
+         - name: Build the standalone binary
+           env:
+              RELEASE_TARGETS: win32-x64
+           run: bun run ci:release:build-binaries
+         - name: Describe the build
+           run: |
+              set -euo pipefail
+              f=packages/coding-agent/binaries/omp-windows-x64.exe
+              ls -l "$f"
+              sha256sum "$f" | tee "$f.sha256"
+              git log -1 --format='%H %s' | tee -a "$f.sha256"
+         - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: omp-windows-x64
+              path: |
+                 packages/coding-agent/binaries/omp-windows-x64.exe
+                 packages/coding-agent/binaries/omp-windows-x64.exe.sha256
+              if-no-files-found: error
