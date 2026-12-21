@@ -946,12 +946,26 @@ export class LiveSessionController {
 				this.#addTranscript("assistant", event.item.text);
 				break;
 			case "turn.created":
+				// Fork test build only: trace (no transcript text).
+				logger.info("Live turn trace", {
+					event: "turn.created",
+					role: event.turn.role,
+					id: event.turn.id,
+					chars: event.turn.transcript.length,
+				});
 				this.#openTurn(event.turn.id, event.turn.role, event.turn.transcript);
 				break;
 			case "turn.delta":
 				this.#extendTurn(event.turnId, event.delta);
 				break;
 			case "turn.done":
+				// Fork test build only: trace (no transcript text).
+				logger.info("Live turn trace", {
+					event: "turn.done",
+					role: event.turn.role,
+					id: event.turn.id,
+					chars: event.turn.transcript.length,
+				});
 				if (event.turn.role === "user") this.#userInputs += 1;
 				// Before transcript deduplication: a repeated "Okay." is still a new caller turn.
 				if (event.turn.role === "user" && event.turn.transcript.trim()) this.#callerSpoke();
