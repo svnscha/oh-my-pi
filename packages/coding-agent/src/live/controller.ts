@@ -607,6 +607,10 @@ export class LiveSessionController {
 			// The new media session may reuse delegation ids, so the earlier record means nothing there.
 			this.#lastDelegation = undefined;
 			this.#answering = undefined;
+			// The caller's stored words belong to the old media: the new media's first partial, even with the same
+			// words, is new speech and must open the gate.
+			this.#userTranscript = "";
+			this.#userTranscriptFinal = false;
 			logger.info("Live route switching", {
 				from: this.#route ? describeLiveRoute(this.#route) : undefined,
 				to: describeLiveRoute(route),

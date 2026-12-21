@@ -267,6 +267,7 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 	}[] = [];
 	let nextConnectGate: PromiseWithResolvers<void> | undefined;
 	let streaming = false;
+	let delegations = 0;
 	const transports: {
 		options: LiveTransportOptions;
 		sent: LiveClientMessage[];
@@ -350,7 +351,9 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 				emit = listener;
 				return () => {};
 			},
-			sendCustomMessage: async () => {},
+			sendCustomMessage: async () => {
+				delegations += 1;
+			},
 		} as unknown as LiveSessionControllerOptions["session"],
 		extractAssistantText: message => message.content.map(block => (block.type === "text" ? block.text : "")).join(""),
 		remoteAudio: remoteAudio ?? remote,
@@ -389,6 +392,8 @@ function routedCall(host: HostAudioDevices, history: AgentMessage[] = [], remote
 		setStreaming: (value: boolean) => {
 			streaming = value;
 		},
+		/** How many delegations reached the coding agent. */
+		delegations: () => delegations,
 	};
 }
 
@@ -606,6 +611,48 @@ describe("context held while the user speaks across a route switch", () => {
 		expect(contexts(second?.sent)).toEqual([
 			["session.context.append", undefined, expect.stringContaining("Fixed on main.")],
 			["delegation.context.append", "d2", expect.stringContaining("Second answer.")],
+		]);
+		await call.controller.stop();
+	});
+
+	test("the same words spoken on the new media after an unfinished turn on the old one are new caller input", async () => {
+		const call = await startRoutedCall(HOST);
+		vi.useFakeTimers();
+		const [first] = call.transports;
+		first?.event({ type: "input_transcript.added", item: { text: "Yes" } });
+		vi.advanceTimersByTime(USER_TURN_STALE_MS + 1);
+		await call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		const second = call.transports[1];
+		const delegate = (id: string) =>
+			second?.event({
+				type: "delegation.created",
+				item: { type: "delegation", target: "client", id, content: [{ type: "input_text", text: "Yes" }] },
+			});
+		delegate("d1");
+		second?.event({ type: "input_transcript.added", item: { text: "Yes" } });
+		delegate("d2");
+		expect(call.delegations()).toBe(2);
+		await call.controller.stop();
+	});
+
+	test("the same words spoken on the new media after an unfinished turn on the old one open the gate", async () => {
+		const call = await startRoutedCall(HOST);
+		vi.useFakeTimers();
+		const [first] = call.transports;
+		first?.event({ type: "input_transcript.added", item: { text: "Yes" } });
+		vi.advanceTimersByTime(USER_TURN_STALE_MS + 1);
+		await call.controller.switchRoute({ kind: "host", inputDevice: USB_MIC.id });
+		const second = call.transports[1];
+		second?.event({ type: "input_transcript.added", item: { text: "Yes" } });
+		call.emit({ type: "message_start", message: assistant("Background news.") });
+		call.emit({ type: "message_end", message: assistant("Background news.") });
+		vi.advanceTimersByTime(USER_TURN_STALE_MS - 1);
+		await settle();
+		expect(contexts(second?.sent)).toEqual([]);
+		vi.advanceTimersByTime(1);
+		await settle();
+		expect(contexts(second?.sent)).toEqual([
+			["session.context.append", undefined, expect.stringContaining("Background news.")],
 		]);
 		await call.controller.stop();
 	});
