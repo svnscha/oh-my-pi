@@ -1,6 +1,6 @@
 import * as os from "node:os";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, OAuthAccessSource } from "@oh-my-pi/pi-ai";
 import { logger, MAX_TIMER_DELAY_MS, prompt, toError } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { AgentSession } from "../session/agent-session";
@@ -137,6 +137,13 @@ export interface LiveSessionControllerOptions {
 	 * phase is `muted`. Levels are not reported in this mode, and the route cannot change.
 	 */
 	sdpOffer?: string;
+	/**
+	 * Host-owned OAuth resolver for this call's Codex signaling. Unset uses the text session's auth storage.
+	 * A service can bind it to a private refresh owner without sharing that owner's database or refresh
+	 * tokens. Failure never falls back to the text session's credentials. A bound source makes `live.provider`
+	 * `auto` mean Codex.
+	 */
+	oauthAccessSource?: OAuthAccessSource;
 	/** Media route the call starts on; unset picks {@link defaultLiveRoute}. Ignored with `sdpOffer`. */
 	route?: LiveRoute;
 	/** Remote Tern viewers that can host the call's audio (default: the native host's TSP connection). */
@@ -216,6 +223,7 @@ export class LiveSessionController {
 	readonly #voice: string | undefined;
 	readonly #instructionsTemplate: string;
 	readonly #sdpOffer: string | undefined;
+	readonly #oauthAccessSource: OAuthAccessSource | undefined;
 
 	#transport: LiveTransport | undefined;
 	/** The custom server set by `live.endpoint`, resolved at start; unset uses {@link #provider}. */
@@ -317,6 +325,7 @@ export class LiveSessionController {
 		this.#voice = options.voice?.trim() || undefined;
 		this.#instructionsTemplate = options.instructions ?? liveInstructionsTemplate;
 		this.#sdpOffer = options.sdpOffer;
+		this.#oauthAccessSource = options.oauthAccessSource;
 		this.#requestedRoute = options.route;
 		this.#remoteAudio = options.remoteAudio ?? remoteAudioEndpoints;
 		this.#hostDevices = options.hostDevices ?? listHostAudioDevices;
@@ -531,6 +540,7 @@ export class LiveSessionController {
 		}
 		const transport = new LiveTransport({
 			authStorage: this.#session.modelRegistry.authStorage,
+			oauthAccessSource: this.#oauthAccessSource,
 			endpoint: this.#endpoint,
 			provider: this.#provider,
 			sessionId: this.#session.sessionId,
@@ -962,6 +972,7 @@ export class LiveSessionController {
 		if (choice === "auto" && cfgOffline.get(this.#session.settings)) {
 			return liveProviderOf(this.#session.model?.provider) ?? "codex";
 		}
+		if (choice === "auto" && this.#oauthAccessSource) return "codex";
 		return await resolveLiveProvider(choice, this.#session.modelRegistry.authStorage);
 	}
 

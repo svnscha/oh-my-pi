@@ -1,4 +1,4 @@
-import { type AuthStorage, type OAuthAccess, withOAuthAccess } from "@oh-my-pi/pi-ai";
+import { type AuthStorage, type OAuthAccess, type OAuthAccessSource, withOAuthAccess } from "@oh-my-pi/pi-ai";
 import { getProxyForUrl, wrapFetchForProxy } from "@oh-my-pi/pi-ai/utils/proxy";
 import { CODEX_BASE_URL, getCodexAccountId, OPENAI_HEADERS } from "@oh-my-pi/pi-catalog/wire/codex";
 import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
@@ -164,6 +164,8 @@ export interface LiveHostAudio {
 /** Configuration required to establish a live call. */
 export interface LiveTransportOptions {
 	authStorage: AuthStorage;
+	/** Host-owned OAuth resolver for Codex signaling; unset uses {@link authStorage}. Never falls back to it on failure. */
+	oauthAccessSource?: OAuthAccessSource;
 	/** Custom realtime server; unset runs the call on {@link provider}. */
 	endpoint?: LiveEndpoint;
 	/**
@@ -446,7 +448,7 @@ export class LiveTransport {
 		}
 		const attestation = generateCodexAttestation();
 		return await withOAuthAccess(
-			this.#options.authStorage,
+			this.#options.oauthAccessSource ?? this.#options.authStorage,
 			LIVE_PROVIDER,
 			async access => {
 				// Only a configured voice costs the voice-list round trip, overlapping the attestation.
