@@ -152,6 +152,19 @@ export const cfgLiveApiKey = register({
 	},
 });
 
+export const cfgLiveHoldContextWhileUserSpeaks = register({
+	id: "live.holdContextWhileUserSpeaks",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Hold Results While Speaking",
+		description:
+			"Hold delegated results, progress and updates for the live voice while you speak; they follow 700 ms after your turn ends (3 s without new words, 15 s at most), updates also wait for the voice to stop speaking",
+	},
+});
+
 export const cfgLiveSleepPrevention = register({
 	id: "live.sleepPrevention",
 	type: "enum",
@@ -171,6 +184,33 @@ export const cfgLiveSleepPrevention = register({
 				label: "Prevent Display Sleep",
 				description: "Also keep the display from idle-sleeping (macOS `caffeinate -i -d`)",
 			},
+		],
+	},
+});
+
+export const cfgLiveIdleStopMinutes = register({
+	id: "live.idleStopMinutes",
+	type: "number",
+	default: 10,
+	validate: raw => {
+		if (typeof raw === "number" && raw < 0) {
+			throw new Error(`Invalid live.idleStopMinutes: expected 0 or more minutes, got ${raw}.`);
+		}
+	},
+	ui: {
+		tab: "providers",
+		group: "Services",
+		label: "Live Idle Stop",
+		description:
+			"End a live call whose audio runs on this machine or a Tern viewer after this many minutes without speech or agent work (a muted call still bills by the minute); 0 keeps calls open until you end them",
+		options: [
+			{ value: "0", label: "Never" },
+			{ value: "2", label: "2 minutes" },
+			{ value: "5", label: "5 minutes" },
+			{ value: "10", label: "10 minutes" },
+			{ value: "15", label: "15 minutes" },
+			{ value: "30", label: "30 minutes" },
+			{ value: "60", label: "1 hour" },
 		],
 	},
 });
