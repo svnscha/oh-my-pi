@@ -734,8 +734,17 @@ export type ExtensionAgentMessage = UserMessage | AssistantMessage | ToolResultM
 
 /** An agent an extension runs elsewhere, as {@link ExtensionContext.startAgent} takes it. */
 export interface ExtensionAgentSpec {
-	/** Preferred id; cleaned and made unique like a `task` subagent's name. */
+	/** Preferred id; cleaned and made unique like a `task` subagent's name (unless {@link reuse} takes it over). */
 	name?: string;
+	/**
+	 * Keep the id of an earlier run of this agent, such as one a resumed session lists as `parked` after a restart.
+	 * When the cleaned `name` is held by a parked or killed agent that an extension ran elsewhere (a child of this
+	 * session's agent, with no session of its own), this agent takes that exact id and continues its transcript:
+	 * `agent://<id>` and `history://<id>` then read one transcript across both runs, and a kill marker is removed.
+	 * When the name is free, the agent gets it as without `reuse`. A live agent, or any other kind of agent, keeps its
+	 * id; this one then gets a suffixed id as without `reuse`.
+	 */
+	reuse?: boolean;
 	/** Agent type the roster and HUD show (default `"external"`). */
 	agent?: string;
 	/** One line on what it works on, for the roster, HUD and job list. */
@@ -1171,7 +1180,8 @@ export interface ExtensionContext {
 	 * read it. Messages mid-turn reach `spec.onMessage`; with `spec.onFollowUp`, a message after a turn starts the
 	 * next one. `run`'s string is its result, a rejection its failure, both capped like {@link startAsyncJob}'s. Once
 	 * it finishes (its last turn ends without `onFollowUp`, the extension calls `close()`, or it is killed) it is
-	 * parked or aborted and cannot be revived; start a new one to continue. Rejects at the session's running-job
+	 * parked or aborted and cannot be revived; start a new one to continue (with `spec.reuse` under the same name, it
+	 * keeps the id and the transcript). Rejects at the session's running-job
 	 * limit. Optional: absent when the session has no job manager.
 	 */
 	startAgent?(

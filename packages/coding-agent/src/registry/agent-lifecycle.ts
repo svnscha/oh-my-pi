@@ -58,7 +58,7 @@ async function persistAgentTombstone(ref: AgentRef, sessionFile: string): Promis
 }
 
 /** Drop the kill marker of a reopened agent so later persisted scans list it as parked, not killed. */
-async function removeAgentTombstone(ref: AgentRef, sessionFile: string): Promise<void> {
+export async function removeAgentTombstone(ref: AgentRef, sessionFile: string): Promise<void> {
 	const marker = getAgentTombstonePath(sessionFile);
 	const storage = agentTranscriptStorage(ref);
 	try {

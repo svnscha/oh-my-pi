@@ -17,11 +17,12 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { AsyncJobManagerApi, AsyncJobRun } from "../../async/job-manager";
 import type { IrcBusApi, IrcReceiver } from "../../irc/bus";
 import { OPERATOR_SENDER_ID } from "../../irc/irc-types";
-import type { AgentLifecycleApi } from "../../registry/agent-lifecycle";
-import type { AgentRegistryApi } from "../../registry/agent-registry";
+import { type AgentLifecycleApi, removeAgentTombstone } from "../../registry/agent-lifecycle";
+import type { AgentRef, AgentRegistryApi } from "../../registry/agent-registry";
 import { EXTENSION_AGENT_ENTRY } from "../../registry/persisted-agents";
 import { SessionManager } from "../../session/session-manager";
 import { customSessionStorage } from "../../session/session-storage";
+import { sanitizeAgentId } from "../../task/name-generator";
 import type { AgentOutputManager } from "../../task/output-manager";
 import {
 	type SubagentLifecyclePayload,
@@ -101,12 +102,26 @@ export async function startExtensionAgent(
 	const model = (spec.model && extensionJobText(spec.model)) || undefined;
 
 	await host.outputManager.reserve(registry.list().map(ref => ref.id));
-	const id = await host.outputManager.allocate(spec.name);
+	const wanted = spec.reuse ? sanitizeAgentId(spec.name) : undefined;
+	const stale = wanted ? registry.get(wanted) : undefined;
+	// Only an agent an extension ran elsewhere and closed: nothing live, nothing a local subagent could resume.
+	const takeover: AgentRef | undefined =
+		stale &&
+		stale.runsElsewhere &&
+		stale.session === null &&
+		stale.parentId === ownerId &&
+		(stale.status === "parked" || stale.status === "aborted")
+			? stale
+			: undefined;
+	// A free plain name needs no takeover: `allocate` hands it out.
+	const id = takeover ? takeover.id : await host.outputManager.allocate(spec.name);
 	const ownerSessionFile = host.sessionManager.getSessionFile();
 	// Where a spawned subagent's transcript goes: the owner's session folder.
 	const sessionFile = ownerSessionFile ? path.join(ownerSessionFile.slice(0, -6), `${id}.jsonl`) : null;
 	const storage = host.sessionManager.getStorage();
 	let transcript: SessionManager;
+	// A takeover continues the earlier run's transcript; only a file this call creates is removed on failure.
+	const continued = takeover && sessionFile ? await storage.exists(sessionFile) : false;
 	if (sessionFile) {
 		await fs.mkdir(path.dirname(sessionFile), { recursive: true });
 		transcript = await SessionManager.open(sessionFile, undefined, storage, {
@@ -116,13 +131,13 @@ export async function startExtensionAgent(
 			suppressBreadcrumb: true,
 		});
 		// Marks the transcript as one driven elsewhere, for a scan after a restart (it never gets a `session_init`).
-		transcript.appendCustomEntry(EXTENSION_AGENT_ENTRY, { agent });
+		if (!continued) transcript.appendCustomEntry(EXTENSION_AGENT_ENTRY, { agent });
 		// A new session file is written lazily, at its first assistant message; readers need it now.
 		try {
 			await transcript.ensureOnDisk();
 		} catch (error) {
 			await transcript.close().catch(() => {});
-			await storage.unlink(sessionFile).catch(() => {});
+			if (!continued) await storage.unlink(sessionFile).catch(() => {});
 			throw error;
 		}
 	} else {
@@ -132,8 +147,9 @@ export async function startExtensionAgent(
 
 	const discardTranscript = async (): Promise<void> => {
 		await transcript.close().catch(() => {});
-		if (sessionFile) await storage.unlink(sessionFile).catch(() => {});
+		if (sessionFile && !continued) await storage.unlink(sessionFile).catch(() => {});
 	};
+	if (takeover) registry.unregister(takeover.id, takeover);
 	const ref = registry.registerIfAvailable(
 		{
 			id,
@@ -155,6 +171,8 @@ export async function startExtensionAgent(
 		await discardTranscript();
 		throw new Error(`Agent id "${id}" is already registered.`);
 	}
+	// The takeover ends the earlier kill: later scans list the agent as running or parked, not killed.
+	if (takeover?.status === "aborted" && sessionFile) await removeAgentTombstone(takeover, sessionFile);
 
 	/** Time spent in turns, not idle between them: what `durationMs` reports. */
 	let activeMs = 0;

@@ -575,6 +575,91 @@ describe("ExtensionContext.startAgent", () => {
 		expect(second.id).toBe("Twin-2");
 	});
 
+	describe("reuse", () => {
+		/** Forget `id` and list it again from its transcript, as a resumed session's persisted scan does. */
+		async function rescan(id: string): Promise<void> {
+			const registry = AgentRegistry.global();
+			const parent = session!.sessionManager;
+			parent.appendMessage(assistant("parent turn"));
+			await parent.flush();
+			registry.unregister(id);
+			await registerPersistedSubagents(registry, parent.getSessionFile()!);
+		}
+
+		it("keeps the plain id and one transcript across a restart", async () => {
+			await start();
+			const settled = deliveries(1);
+			const first = await ctx.startAgent!({ name: "Stable", task: "First task" }, async run => {
+				run.append(assistant("First answer."));
+				return "one";
+			});
+			await settled;
+			await rescan(first.id);
+			expect(AgentRegistry.global().get("Stable")).toMatchObject({ status: "parked", runsElsewhere: true });
+
+			const gate = gated();
+			const second = await ctx.startAgent!({ name: "Stable", reuse: true, task: "Second task" }, async run => {
+				run.append(assistant("Second answer."));
+				return gate.run(run);
+			});
+			expect(second.id).toBe("Stable");
+			expect(AgentRegistry.global().get("Stable")).toMatchObject({ status: "running", runsElsewhere: true });
+
+			const sessionFile = AgentRegistry.global().get("Stable")!.sessionFile!;
+			await untilFileContains(sessionFile, "Second answer.");
+			const history = await InternalUrlRouter.instance().resolve("history://Stable", {
+				sessionFile: session!.sessionFile,
+			});
+			for (const text of ["First task", "First answer.", "Second task", "Second answer."]) {
+				expect(history.content).toContain(text);
+			}
+			// One marker, from the file's creation; the continued file got none.
+			expect((await Bun.file(sessionFile).text()).split('"extension-agent"').length - 1).toBe(1);
+			gate.open("done");
+		});
+
+		it("gives a suffix without reuse", async () => {
+			await start();
+			const settled = deliveries(1);
+			const first = await ctx.startAgent!({ name: "Stable" }, async () => "one");
+			await settled;
+			await rescan(first.id);
+
+			const second = await ctx.startAgent!({ name: "Stable" }, gated().run);
+			expect(second.id).toBe("Stable-2");
+		});
+
+		it("never takes the id of a live agent", async () => {
+			await start();
+			const holder = gated();
+			const first = await ctx.startAgent!({ name: "Stable" }, holder.run);
+			const second = await ctx.startAgent!({ name: "Stable", reuse: true }, gated().run);
+			expect(first.id).toBe("Stable");
+			expect(second.id).toBe("Stable-2");
+			expect(AgentRegistry.global().get("Stable")).toMatchObject({ status: "running" });
+			holder.open("done");
+		});
+
+		it("takes over a killed agent and removes its kill marker", async () => {
+			await start();
+			const first = await ctx.startAgent!({ name: "Killed", task: "Work" }, () => new Promise(() => {}));
+			expect(session!.cancelAsyncJob(first.jobId)).toBe(true);
+			await untilLifecycle(first.id, "aborted");
+			const sessionFile = AgentRegistry.global().get("Killed")!.sessionFile!;
+			const marker = `${sessionFile}.tombstone`;
+			expect(fs.existsSync(marker)).toBe(true);
+			await rescan(first.id);
+			expect(AgentRegistry.global().get("Killed")?.status).toBe("aborted");
+
+			const gate = gated();
+			const second = await ctx.startAgent!({ name: "Killed", reuse: true }, gate.run);
+			expect(second.id).toBe("Killed");
+			expect(AgentRegistry.global().get("Killed")?.status).toBe("running");
+			expect(fs.existsSync(marker)).toBe(false);
+			gate.open("done");
+		});
+	});
+
 	it("takes a plain value or a synchronous throw from an untyped run", async () => {
 		await start();
 		const settled = deliveries(2);
