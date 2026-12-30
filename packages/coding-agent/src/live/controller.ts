@@ -326,8 +326,8 @@ export class LiveSessionController {
 	#endedIdleAfterMinutes: number | undefined;
 	/** The microphone hearing sound, so an idle deadline does not cut off words not transcribed yet. */
 	readonly #inputActivity = new OutputActivity(() => {});
-	/** Turns the server opened with `turn.created` and has not ended, by turn id. */
-	readonly #openTurns = new Map<string, { role: LiveTranscript["role"]; text: string; shown: boolean }>();
+	/** Turns the server opened with `turn.created` and has not ended, by turn id; `turn` is set once one shows. */
+	readonly #openTurns = new Map<string, { role: LiveTranscript["role"]; text: string; turn?: number }>();
 	readonly #outputActivity = new OutputActivity(() =>
 		this.#guardEvent(() => {
 			if (this.#pendingDelegations.length === 0) this.#refreshAudioPhase();
@@ -534,6 +534,7 @@ export class LiveSessionController {
 			const closeError = await this.#closeMedia(true);
 			if (closeError) logger.warn("Closing the previous live media failed", { error: closeError.message });
 			if (this.#stopped) return;
+			this.#endPartialTranscripts();
 			const turns = newestTurns(
 				[...this.#priorHistory, ...this.#callTurns],
 				RECONNECT_MAX_TURNS,
@@ -1250,7 +1251,7 @@ export class LiveSessionController {
 
 	/** Starts tracking a turn the server opened; its partial text shows as the live transcript. */
 	#openTurn(id: string, role: LiveTranscript["role"], text: string): void {
-		this.#openTurns.set(id, { role, text: "", shown: false });
+		this.#openTurns.set(id, { role, text: "" });
 		if (this.#openTurns.size > OPEN_TURNS_KEPT) {
 			const oldest = this.#openTurns.keys().next().value;
 			if (oldest !== undefined) this.#openTurns.delete(oldest);
@@ -1265,11 +1266,23 @@ export class LiveSessionController {
 		open.text += fragment;
 		const text = open.text.trim();
 		if (!text) return;
-		if (!open.shown) {
-			open.shown = true;
-			this.#startTranscriptTurn(open.role);
+		open.turn ??= this.#startTranscriptTurn(open.role);
+		this.#storeTranscript(open.role, text, false, open.turn);
+	}
+
+	/**
+	 * Ends what a replaced media left unfinished: no `turn.done` will follow, so partial text becomes final on
+	 * screen, stays out of the voice history, and the next media's words start turns of their own.
+	 */
+	#endPartialTranscripts(): void {
+		for (const open of this.#openTurns.values()) {
+			if (open.turn !== undefined) this.#storeTranscript(open.role, open.text, true, open.turn);
 		}
-		this.#storeTranscript(open.role, text, false);
+		this.#openTurns.clear();
+		if (!this.#userTranscriptFinal) this.#storeTranscript("user", this.#userTranscript, true);
+		if (!this.#assistantTranscriptFinal) this.#storeTranscript("assistant", this.#assistantTranscript, true);
+		this.#userTranscript = "";
+		this.#assistantTranscript = "";
 	}
 
 	/**
@@ -1279,15 +1292,14 @@ export class LiveSessionController {
 	 */
 	#completeTurn(id: string | undefined, role: LiveTranscript["role"], text: string): void {
 		const open = id === undefined ? undefined : this.#openTurns.get(id);
-		if (!open) {
+		if (id === undefined || !open) {
 			this.#finishTranscript(role, text);
 			return;
 		}
-		this.#openTurns.delete(id!);
+		this.#openTurns.delete(id);
 		const finished = text.trim() || open.text.trim();
 		if (!finished) return;
-		if (!open.shown) this.#startTranscriptTurn(open.role);
-		this.#storeTranscript(open.role, finished, true);
+		this.#storeTranscript(open.role, finished, true, open.turn ?? this.#startTranscriptTurn(open.role));
 		this.#recordTurn(open.role, finished);
 	}
 
@@ -1295,30 +1307,37 @@ export class LiveSessionController {
 		if (!text) return;
 		const current = role === "user" ? this.#userTranscript : this.#assistantTranscript;
 		const wasFinal = role === "user" ? this.#userTranscriptFinal : this.#assistantTranscriptFinal;
-		if (!current) {
+		// The partial of a turn still open under its own id belongs to that turn, not to this done.
+		const latest = role === "user" ? this.#userTranscriptTurn : this.#assistantTranscriptTurn;
+		const foreign =
+			!wasFinal && [...this.#openTurns.values()].some(open => open.role === role && open.turn === latest);
+		if (!current || foreign) {
 			this.#startTranscriptTurn(role);
 		} else if (wasFinal) {
 			if (text === current) return;
 			this.#startTranscriptTurn(role);
 		}
-		const next = !wasFinal && current.startsWith(text) && current.length > text.length ? current : text;
+		const keep = !wasFinal && !foreign && current.startsWith(text) && current.length > text.length;
+		const next = keep ? current : text;
 		this.#storeTranscript(role, next, true);
 		const finished = next.trim();
 		if (finished) this.#recordTurn(role, finished);
 	}
 
-	#startTranscriptTurn(role: LiveTranscript["role"]): void {
-		if (role === "user") {
-			this.#userTranscriptTurn += 1;
-		} else {
-			this.#assistantTranscriptTurn += 1;
-		}
+	/** Numbers the role's next turn and returns the number. */
+	#startTranscriptTurn(role: LiveTranscript["role"]): number {
+		return role === "user" ? ++this.#userTranscriptTurn : ++this.#assistantTranscriptTurn;
 	}
 
-	#storeTranscript(role: LiveTranscript["role"], text: string, final: boolean): void {
+	/** `turn` is the role's latest unless the text belongs to an older one still open. */
+	#storeTranscript(
+		role: LiveTranscript["role"],
+		text: string,
+		final: boolean,
+		turn = role === "user" ? this.#userTranscriptTurn : this.#assistantTranscriptTurn,
+	): void {
 		const normalized = text.trim();
 		if (!normalized) return;
-		const turn = role === "user" ? this.#userTranscriptTurn : this.#assistantTranscriptTurn;
 		if (role === "user") {
 			this.#userTranscript = normalized;
 			this.#userTranscriptFinal = final;

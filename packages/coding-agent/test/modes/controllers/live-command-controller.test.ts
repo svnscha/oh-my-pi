@@ -246,6 +246,25 @@ describe("LiveCommandController", () => {
 		}
 	});
 
+	it("shows each finished spoken turn once, also when a later one finishes first", async () => {
+		const { ctx } = createContext();
+		const present = vi.fn((..._args: Parameters<InteractiveModeContext["present"]>) => ({}));
+		Object.assign(ctx, { present });
+		const { controller } = stubbed(ctx, () => ({
+			start: async options => {
+				options.callbacks.onTranscript({ role: "user", turn: 2, text: "Second.", final: true });
+				options.callbacks.onTranscript({ role: "user", turn: 1, text: "First.", final: true });
+				options.callbacks.onTranscript({ role: "user", turn: 1, text: "First.", final: true });
+			},
+		}));
+		try {
+			await controller.handleCommand();
+			expect(present).toHaveBeenCalledTimes(2);
+		} finally {
+			await controller.stop();
+		}
+	});
+
 	it("holds a live.sleepPrevention assertion while the call is connected and releases it on disconnect", async () => {
 		const { ctx } = createContext({ "live.sleepPrevention": "display" });
 		const release = vi.fn();

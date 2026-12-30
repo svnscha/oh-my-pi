@@ -74,8 +74,8 @@ export class LiveCommandController {
 	#assistantTranscript: AssistantView | undefined;
 	#assistantTranscriptTurn = 0;
 	#assistantTranscriptStartedAt = 0;
-	/** The user's last spoken turn shown in the transcript. */
-	#userTranscriptTurn = 0;
+	/** The user's spoken turns shown in the transcript; overlapping turns can finish out of order. */
+	readonly #userTranscriptTurns = new Set<number>();
 	/** Sleep hold (`live.sleepPrevention`) taken once a call connects and released when it ends. */
 	#powerAssertion: PowerAssertionHandle | undefined;
 
@@ -165,7 +165,7 @@ export class LiveCommandController {
 		if (this.#session) throw new Error("A live session is already active");
 		this.#assistantTranscriptTurn = 0;
 		this.#assistantTranscriptStartedAt = 0;
-		this.#userTranscriptTurn = 0;
+		this.#userTranscriptTurns.clear();
 		const visualizer = createLiveCallModel();
 		this.#mountVisualizer(visualizer);
 
@@ -241,8 +241,8 @@ export class LiveCommandController {
 	 * reply to it may have started streaming, so it goes above a spoken reply still in flight.
 	 */
 	#presentUserTranscript(transcript: LiveTranscript): void {
-		if (transcript.turn <= this.#userTranscriptTurn) return;
-		this.#userTranscriptTurn = transcript.turn;
+		if (this.#userTranscriptTurns.has(transcript.turn)) return;
+		this.#userTranscriptTurns.add(transcript.turn);
 		const { text } = transcript;
 		this.#ctx.present(() => SpokenTurnBlock({ text }), { before: this.#assistantTranscript?.block });
 	}

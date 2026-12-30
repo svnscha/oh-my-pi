@@ -302,6 +302,47 @@ describe("live partial transcripts", () => {
 		await call.controller.stop();
 	});
 
+	test("overlapping turns of one role keep their own numbers, whichever ends first", async () => {
+		const call = await startCall();
+		call.created("u1", "user", "First");
+		call.created("u2", "user", "Second");
+		call.delta("u1", " question");
+		expect(last(call)).toEqual({ role: "user", turn: 1, text: "First question", final: false });
+		call.turn("user", "Second question.", "u2");
+		call.turn("user", "First question.", "u1");
+		expect(call.transcripts.filter(t => t?.final)).toEqual([
+			{ role: "user", turn: 2, text: "Second question.", final: true },
+			{ role: "user", turn: 1, text: "First question.", final: true },
+		]);
+		await call.controller.stop();
+	});
+
+	test("a done of an unknown turn does not take over the partial of an open one", async () => {
+		const call = await startCall();
+		call.created("a1", "assistant", "Let me check the list");
+		call.turn("assistant", "Let me");
+		expect(last(call)).toEqual({ role: "assistant", turn: 2, text: "Let me", final: true });
+		call.turn("assistant", "Let me check the list.", "a1");
+		expect(last(call)).toEqual({ role: "assistant", turn: 1, text: "Let me check the list.", final: true });
+		await call.controller.stop();
+	});
+
+	test("a media switch ends the partial turns, and the new media's words start their own", async () => {
+		const call = await startCall([], { route: "host" });
+		call.created("a1", "assistant", "Let me check");
+		call.server({ type: "input_transcript.added", item: { text: "Wait" } });
+		await call.controller.switchRoute({ kind: "host" });
+		expect(latest(call, "assistant")).toEqual({ role: "assistant", turn: 1, text: "Let me check", final: true });
+		expect(latest(call, "user")).toEqual({ role: "user", turn: 1, text: "Wait", final: true });
+
+		call.delta("a1", " late");
+		call.server({ type: "output_transcript.added", item: { text: "Hi again" } });
+		call.server({ type: "input_transcript.added", item: { text: "Go on" } });
+		expect(latest(call, "assistant")).toEqual({ role: "assistant", turn: 2, text: "Hi again", final: false });
+		expect(latest(call, "user")).toEqual({ role: "user", turn: 2, text: "Go on", final: false });
+		await call.controller.stop();
+	});
+
 	test("a done without a turn id is a standalone final turn", async () => {
 		const call = await startCall();
 		call.turn("assistant", "Done.");

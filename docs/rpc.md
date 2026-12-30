@@ -1720,9 +1720,15 @@ OpenAI Realtime WebRTC API relative to the base:
    `{ "type": "session.update", "session": { "type": "realtime", "instructions", "audio": { "output": { "voice" } }, "delegation": { "type": "client" } } }`;
    the server picks the model. The session then runs the same events as on Codex:
    `session.started`/`session.updated`, `input_transcript.added`,
-   `output_transcript.added`, `turn.done`, `delegation.created` and `error` from the
-   server, `delegation.context.append`, `session.context.append` and `session.close`
-   from omp.
+   `output_transcript.added`, `turn.created`, `turn.delta`, `turn.done`,
+   `delegation.created` and `error` from the server, `delegation.context.append`,
+   `session.context.append` and `session.close` from omp.
+
+   Partial transcripts are optional: `turn.created` opens a turn
+   (`turn: { id, role, transcript }`), `turn.delta` (`turn_id`, `delta`) appends to it,
+   and the `turn.done` with the same `turn.id` ends it with the full transcript.
+   `turn.id` on `turn.done` may be omitted when no turn was created. Report each
+   turn's text either this way or with `*_transcript.added`, not both.
 
 `live.apiKey`, when set, is sent as `Authorization: Bearer <key>` on both
 requests and only to this endpoint; Codex credentials and attestation are never
