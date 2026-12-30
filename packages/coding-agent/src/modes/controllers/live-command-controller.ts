@@ -38,6 +38,8 @@ import { bottomSheetView, firstOfKind } from "./selector-views";
 import { type PowerAssertionHandle, startPowerAssertion } from "../../session/power-assertion-backend";
 
 const ANIMATION_INTERVAL_MS = 80;
+/** Spoken turns remembered or streaming at once; turns overlap by a handful at most. */
+const SPOKEN_TURNS_TRACKED = 64;
 type LiveSessionFactory = (options: LiveSessionControllerOptions) => LiveSessionController;
 /** A started session, or the connect failure `#finish` has already shown and cleaned up. */
 type LiveStartOutcome = { session: LiveSessionController } | { error: Error };
@@ -71,9 +73,10 @@ export class LiveCommandController {
 	#visualizerHandle: OverlayHandle | undefined;
 	#animationInterval: NodeJS.Timeout | undefined;
 	#resumeVocalizer: (() => void) | undefined;
-	#assistantTranscript: AssistantView | undefined;
+	/** Spoken reply rows still streaming, by turn number: an older turn can finish after a newer one started. */
+	readonly #assistantRows = new Map<number, { view: AssistantView; startedAt: number }>();
+	/** The newest assistant turn that got a row. */
 	#assistantTranscriptTurn = 0;
-	#assistantTranscriptStartedAt = 0;
 	/** The user's spoken turns shown in the transcript; overlapping turns can finish out of order. */
 	readonly #userTranscriptTurns = new Set<number>();
 	/** Sleep hold (`live.sleepPrevention`) taken once a call connects and released when it ends. */
@@ -164,7 +167,6 @@ export class LiveCommandController {
 	async #start(voice: string | undefined, remote?: ExtensionLiveStartOptions): Promise<LiveStartOutcome> {
 		if (this.#session) throw new Error("A live session is already active");
 		this.#assistantTranscriptTurn = 0;
-		this.#assistantTranscriptStartedAt = 0;
 		this.#userTranscriptTurns.clear();
 		const visualizer = createLiveCallModel();
 		this.#mountVisualizer(visualizer);
@@ -243,43 +245,44 @@ export class LiveCommandController {
 	#presentUserTranscript(transcript: LiveTranscript): void {
 		if (this.#userTranscriptTurns.has(transcript.turn)) return;
 		this.#userTranscriptTurns.add(transcript.turn);
+		if (this.#userTranscriptTurns.size > SPOKEN_TURNS_TRACKED) {
+			this.#userTranscriptTurns.delete(this.#userTranscriptTurns.values().next().value!);
+		}
 		const { text } = transcript;
-		this.#ctx.present(() => SpokenTurnBlock({ text }), { before: this.#assistantTranscript?.block });
+		const streaming = [...this.#assistantRows.values()].at(-1);
+		this.#ctx.present(() => SpokenTurnBlock({ text }), { before: streaming?.view.block });
 	}
 
 	#presentAssistantTranscript(transcript: LiveTranscript): void {
-		if (
-			transcript.turn < this.#assistantTranscriptTurn ||
-			(transcript.turn === this.#assistantTranscriptTurn && !this.#assistantTranscript)
-		) {
-			return;
-		}
-		if (transcript.turn > this.#assistantTranscriptTurn) {
-			this.#finalizeAssistantTranscript();
+		let row = this.#assistantRows.get(transcript.turn);
+		// A turn without a row that is not newer than the last one has already been settled.
+		if (!row && transcript.turn <= this.#assistantTranscriptTurn) return;
+		const startedAt = row?.startedAt ?? Date.now();
+		const message = spokenAssistantMessage(transcript.text, startedAt);
+		if (!row) {
+			row = { view: this.#ctx.presentAssistant(message, { spoken: true }), startedAt };
+			this.#assistantRows.set(transcript.turn, row);
 			this.#assistantTranscriptTurn = transcript.turn;
+			if (this.#assistantRows.size > SPOKEN_TURNS_TRACKED) {
+				const [turn, oldest] = this.#assistantRows.entries().next().value!;
+				this.#assistantRows.delete(turn);
+				oldest.view.finalized.set(true);
+			}
 		}
-
-		if (!this.#assistantTranscript) this.#assistantTranscriptStartedAt = Date.now();
-		const message = spokenAssistantMessage(transcript.text, this.#assistantTranscriptStartedAt);
-		const view = this.#assistantTranscript ?? this.#ctx.presentAssistant(message, { spoken: true });
-		this.#assistantTranscript = view;
+		const { view } = row;
 		batch(() => {
 			view.message.set(message);
 			view.transient.set(!transcript.final);
 		});
 		if (transcript.final) {
 			view.finalized.set(true);
-			this.#assistantTranscript = undefined;
-			this.#assistantTranscriptStartedAt = 0;
+			this.#assistantRows.delete(transcript.turn);
 		}
 	}
 
-	#finalizeAssistantTranscript(): void {
-		const view = this.#assistantTranscript;
-		if (!view) return;
-		view.finalized.set(true);
-		this.#assistantTranscript = undefined;
-		this.#assistantTranscriptStartedAt = 0;
+	#finalizeAssistantTranscripts(): void {
+		for (const { view } of this.#assistantRows.values()) view.finalized.set(true);
+		this.#assistantRows.clear();
 	}
 
 	#mountVisualizer(visualizer: LiveCallModel): void {
@@ -449,7 +452,7 @@ export class LiveCommandController {
 	}
 
 	#restoreEditor(): void {
-		this.#finalizeAssistantTranscript();
+		this.#finalizeAssistantTranscripts();
 		if (this.#animationInterval) {
 			clearInterval(this.#animationInterval);
 			this.#animationInterval = undefined;

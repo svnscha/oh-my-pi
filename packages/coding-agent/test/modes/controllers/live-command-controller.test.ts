@@ -12,7 +12,7 @@ import { LiveCommandController } from "@oh-my-pi/pi-coding-agent/modes/controlle
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { type OverlayHandle, Shell } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
-import { type JSXNode, resolveChildren, signal } from "@oh-my-pi/pi-tui";
+import { type JSXNode, resolveChildren, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { keyEvent } from "../../helpers/input-harness";
 
 /** Fake InteractiveModeContext on a real shell, recording every dialog mounted in the composer's place. */
@@ -263,6 +263,44 @@ describe("LiveCommandController", () => {
 		} finally {
 			await controller.stop();
 		}
+	});
+
+	it("completes an older spoken reply's own row when it finishes after a newer one started", async () => {
+		const { ctx } = createContext();
+		const views: {
+			block: object;
+			message: Signal<unknown>;
+			transient: Signal<boolean>;
+			finalized: Signal<boolean>;
+		}[] = [];
+		Object.assign(ctx, {
+			presentAssistant: vi.fn(() => {
+				const view = {
+					block: {},
+					message: signal<unknown>(undefined),
+					transient: signal(false),
+					finalized: signal(false),
+				};
+				views.push(view);
+				return view;
+			}),
+		});
+		const { controller } = stubbed(ctx, () => ({
+			start: async options => {
+				options.callbacks.onTranscript({ role: "assistant", turn: 1, text: "Let me", final: false });
+				options.callbacks.onTranscript({ role: "assistant", turn: 2, text: "Sure", final: false });
+				options.callbacks.onTranscript({ role: "assistant", turn: 1, text: "Let me check.", final: true });
+			},
+		}));
+		try {
+			await controller.handleCommand();
+			expect(views).toHaveLength(2);
+			expect(views[0]!.message()).toMatchObject({ content: [{ text: "Let me check." }] });
+			expect(views.map(view => view.finalized())).toEqual([true, false]);
+		} finally {
+			await controller.stop();
+		}
+		expect(views[1]!.finalized()).toBe(true);
 	});
 
 	it("holds a live.sleepPrevention assertion while the call is connected and releases it on disconnect", async () => {

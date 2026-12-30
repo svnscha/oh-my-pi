@@ -317,6 +317,28 @@ describe("live partial transcripts", () => {
 		await call.controller.stop();
 	});
 
+	test("an older turn's late words leave the latest turn current, so the next done gets a row of its own", async () => {
+		const call = await startCall();
+		call.created("u1", "user", "First");
+		call.turn("user", "Second.", "u2");
+		call.delta("u1", " question");
+		call.turn("user", "Third.", "u3");
+		expect(call.transcripts.filter(t => t?.final)).toEqual([
+			{ role: "user", turn: 2, text: "Second.", final: true },
+			{ role: "user", turn: 3, text: "Third.", final: true },
+		]);
+		await call.controller.stop();
+	});
+
+	test("a turn dropped from tracking ends with the text it had", async () => {
+		const call = await startCall();
+		for (let i = 1; i <= 33; i++) call.created(`a${i}`, "assistant", `Reply ${i}`);
+		expect(call.transcripts.filter(t => t?.final)).toEqual([
+			{ role: "assistant", turn: 1, text: "Reply 1", final: true },
+		]);
+		await call.controller.stop();
+	});
+
 	test("a done of an unknown turn does not take over the partial of an open one", async () => {
 		const call = await startCall();
 		call.created("a1", "assistant", "Let me check the list");
@@ -331,11 +353,17 @@ describe("live partial transcripts", () => {
 		const call = await startCall([], { route: "host" });
 		call.created("a1", "assistant", "Let me check");
 		call.server({ type: "input_transcript.added", item: { text: "Wait" } });
+		const replaced = call.transportOptions()!.callbacks.onEvent;
 		await call.controller.switchRoute({ kind: "host" });
 		expect(latest(call, "assistant")).toEqual({ role: "assistant", turn: 1, text: "Let me check", final: true });
 		expect(latest(call, "user")).toEqual({ role: "user", turn: 1, text: "Wait", final: true });
 
+		// The old media's late events, and a delta naming its turn on the new one, change nothing.
+		const reported = call.transcripts.length;
+		replaced({ type: "turn.delta", turnId: "a1", delta: " the list" });
+		replaced({ type: "turn.done", turn: { id: "a1", role: "assistant", transcript: "Let me check the list." } });
 		call.delta("a1", " late");
+		expect(call.transcripts).toHaveLength(reported);
 		call.server({ type: "output_transcript.added", item: { text: "Hi again" } });
 		call.server({ type: "input_transcript.added", item: { text: "Go on" } });
 		expect(latest(call, "assistant")).toEqual({ role: "assistant", turn: 2, text: "Hi again", final: false });

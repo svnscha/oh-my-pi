@@ -74,6 +74,8 @@ const RECONNECT_MAX_CHARS = 12_000;
 const CALL_TURNS_KEPT = 64;
 /** Turns announced by `turn.created` that are tracked at once; the oldest is dropped beyond it. */
 const OPEN_TURNS_KEPT = 32;
+/** Partial text kept per open turn, far beyond a spoken turn; its `turn.done` still carries everything. */
+const OPEN_TURN_MAX_CHARS = 16_000;
 
 /**
  * Idle periods an open agent run may hold a quiet call. A run blocked on a prompt nobody answers never
@@ -1253,8 +1255,9 @@ export class LiveSessionController {
 	#openTurn(id: string, role: LiveTranscript["role"], text: string): void {
 		this.#openTurns.set(id, { role, text: "" });
 		if (this.#openTurns.size > OPEN_TURNS_KEPT) {
-			const oldest = this.#openTurns.keys().next().value;
-			if (oldest !== undefined) this.#openTurns.delete(oldest);
+			const [oldest, dropped] = this.#openTurns.entries().next().value!;
+			this.#openTurns.delete(oldest);
+			if (dropped.turn !== undefined) this.#storeTranscript(dropped.role, dropped.text, true, dropped.turn);
 		}
 		this.#extendTurn(id, text);
 	}
@@ -1263,6 +1266,7 @@ export class LiveSessionController {
 	#extendTurn(id: string, fragment: string): void {
 		const open = this.#openTurns.get(id);
 		if (!open) return;
+		if (open.text.length >= OPEN_TURN_MAX_CHARS) return;
 		open.text += fragment;
 		const text = open.text.trim();
 		if (!text) return;
@@ -1329,7 +1333,10 @@ export class LiveSessionController {
 		return role === "user" ? ++this.#userTranscriptTurn : ++this.#assistantTranscriptTurn;
 	}
 
-	/** `turn` is the role's latest unless the text belongs to an older one still open. */
+	/**
+	 * Reports a transcript of the role's latest turn, or of an older one still open. Only the latest becomes the
+	 * role's current transcript, which `*_transcript.added` and a done without a known turn continue.
+	 */
 	#storeTranscript(
 		role: LiveTranscript["role"],
 		text: string,
@@ -1339,9 +1346,11 @@ export class LiveSessionController {
 		const normalized = text.trim();
 		if (!normalized) return;
 		if (role === "user") {
-			this.#userTranscript = normalized;
-			this.#userTranscriptFinal = final;
-		} else {
+			if (turn === this.#userTranscriptTurn) {
+				this.#userTranscript = normalized;
+				this.#userTranscriptFinal = final;
+			}
+		} else if (turn === this.#assistantTranscriptTurn) {
 			this.#assistantTranscript = normalized;
 			this.#assistantTranscriptFinal = final;
 		}
