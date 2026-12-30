@@ -1512,3 +1512,4 @@
 - Fixed the shared browser's start error showing Chrome's "Failed to create a ProcessSingleton" output when another browser, such as an older omp version's shared browser, still holds the project's browser profile; the error now names that browser and its pid (not on Windows) ([#21847](https://github.com/can1357/oh-my-pi/pull/21847) by [@tuschla](https://github.com/tuschla))
 
 Older entries are archived in [packages/coding-agent/CHANGELOG.md@1a1dbd9559c6](https://github.com/can1357/oh-my-pi/blob/1a1dbd9559c606b8d509c0c9a6e5c67885b64cae/packages/coding-agent/CHANGELOG.md).
+
